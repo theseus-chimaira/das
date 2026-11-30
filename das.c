@@ -65,6 +65,7 @@ typedef unsigned long long das_word_t;
 #define DAS_OBJ_RELOC_SYMBOL_LH18 4
 #define DAS_OBJ_RELOC_LOCAL_ADDR30 5
 #define DAS_OBJ_RELOC_SYMBOL_ADDR30 6
+#define DAS_OBJ_RELOC_WORD36 7
 #define DAS_ADDR30_MASK DAS_W(07777777777)
 #define DAS_MAGIC_DXR ((((das_word_t)044) << 12) | (((das_word_t)070) << 6) | DAS_W(062))
 #define DAS_WORD(lh,rh) ((((das_word_t)((lh) & DAS_HALF_MASK)) << 18) | ((das_word_t)((rh) & DAS_HALF_MASK)))
@@ -1977,6 +1978,9 @@ struct asmctx {
 #endif
     char entry_name[DAS_MAX_NAME + 1];
     int object_mode;
+#if !defined(DAS_NATIVE_PHASE1_ONLY)
+    int obj_extended; /* 0: DOBJ1, 1: DOBJ2, 2: DOBJ3 */
+#endif
     unsigned int obj_global_count;
     unsigned int obj_entry_symbol;
     int eval_reloc_kind;
@@ -1993,7 +1997,6 @@ struct asmctx {
     struct das_obj_reloc *obj_relocs;
     unsigned int obj_reloc_count;
     unsigned int obj_reloc_cap;
-    int obj_extended;
     struct das_set_reloc *set_relocs;
     unsigned int set_reloc_cap;
 #endif
@@ -3335,13 +3338,13 @@ static int obj_reloc_add(struct asmctx *c, int loc_sec, unsigned int offset,
         loc_sec < DAS_SEC_TEXT || loc_sec > DAS_SEC_DATA ||
         target_sec < DAS_SEC_ABS || target_sec > DAS_SEC_BSS ||
         type < DAS_OBJ_RELOC_LOCAL_RH18 ||
-        type > DAS_OBJ_RELOC_SYMBOL_LH18)
+        (type > DAS_OBJ_RELOC_SYMBOL_LH18 && type != DAS_OBJ_RELOC_WORD36))
         return -1;
     record[0] = DAS_WORD(((unsigned int)loc_sec << 15U) |
         ((unsigned int)type << 12U) |
         ((unsigned int)target_sec << 9U), offset);
     record[1] = DAS_WORD(0U, symbol);
-    record[2] = obj_18_addend(addend);
+    record[2] = type == DAS_OBJ_RELOC_WORD36 ? addend : obj_18_addend(addend);
     if (wordfile_append(&c->obj_reloc_spill, record, 3U) != 0)
         return -1;
     c->obj_reloc_count++;
@@ -3485,7 +3488,8 @@ static int obj_reloc_add(struct asmctx *c, int loc_sec, unsigned int offset,
     r->target_sec = target_sec;
     r->symbol = symbol;
     r->addend = type == DAS_OBJ_RELOC_LOCAL_ADDR30 ||
-        type == DAS_OBJ_RELOC_SYMBOL_ADDR30 ? addend : obj_18_addend(addend);
+        type == DAS_OBJ_RELOC_SYMBOL_ADDR30 ||
+        type == DAS_OBJ_RELOC_WORD36 ? addend : obj_18_addend(addend);
     return 0;
 }
 #endif
@@ -3554,12 +3558,10 @@ static unsigned int literal_image_words(const char *expr, unsigned int len)
     p = skipws(tmp);
     q = p;
     while (*q != 0 && !isspace((unsigned char)*q) && *q != ',') {
-#ifndef DAS_NATIVE
         /* Parenthesized pseudo-operators include their own commas.
          * Recognize the operator even without intervening whitespace. */
         if (*p == '%' && *q == '(')
             break;
-#endif
         q++;
     }
     if (q != p && literal_first_token_is_operator(p, q, 0))
@@ -3696,6 +3698,8 @@ static int literal_first_token_is_operator(const char *expr, const char *end,
     memcpy(name, expr, copylen);
     name[copylen] = 0;
     if (opcode_name_known(name))
+        return 1;
+    if (pref_i(name, "%WORD36", 7) && (prefix_ok || n == 7U))
         return 1;
 #ifndef DAS_NATIVE
     if (pref_i(name, "%GADDR", 6) && (prefix_ok || n == 6U))
@@ -7082,8 +7086,13 @@ static int global_address(struct asmctx *c, das_word_t y, int reloc)
         }
     }
 #ifndef DAS_NATIVE
-    if (c->object_mode)
+    if (c->object_mode) {
+        if (c->obj_extended == 2) {
+            fprintf(stderr, "das: cannot mix DOBJ2 and DOBJ3 relocations\n");
+            return -1;
+        }
         c->obj_extended = 1;
+    }
 #endif
     return 0;
 }
@@ -7426,6 +7435,13 @@ static int output_object_relocate_word(struct das_output *out,
     output_object_location(out, off, &loc_sec, &loc_off);
     target_sec = c->eval_target_sec;
     addend = c->eval_addend;
+    if (c->eval_reloc_kind == DAS_OBJ_RELOC_WORD36) {
+        if (obj_reloc_add(c, loc_sec, loc_off, DAS_OBJ_RELOC_WORD36,
+                target_sec, c->eval_symbol, addend) != 0)
+            return -1;
+        *word = DAS_W(0);
+        return 0;
+    }
 #ifndef DAS_NATIVE
     if (c->eval_reloc_kind == DAS_OBJ_RELOC_LOCAL_ADDR30 ||
         c->eval_reloc_kind == DAS_OBJ_RELOC_SYMBOL_ADDR30) {
@@ -7728,9 +7744,9 @@ static int output_emit_zeros(struct das_output *out, unsigned int off,
 /* DOBJ1 native output uses the same five-word format as host DAS.  Symbol
  * definitions are streamed in stable global-index order from symbol spill,
  * followed by relocation triples from the separate relocation scratch. */
-static das_word_t native_obj_magic(void)
+static das_word_t native_obj_magic(int extended)
 {
-    static const char text[] = "DOBJ1 ";
+    const char *text = extended == 2 ? "DOBJ3 " : "DOBJ1 ";
     das_word_t word;
     unsigned int i;
 
@@ -7827,22 +7843,40 @@ static int output_finish_object(struct das_output *out)
     if (count != c->obj_global_count)
         return -1;
 
-    copied = 0U;
-    while (copied < c->obj_reloc_spill.words) {
-        chunk = c->obj_reloc_spill.words - copied;
-        if (chunk > DAS_OUTPUT_BUFFER_WORDS)
-            chunk = DAS_OUTPUT_BUFFER_WORDS;
-        if (wordfile_read(&c->obj_reloc_spill, copied,
-                das_native_output_buffer, chunk) != 0 ||
-            write_words_host(out->file, das_native_output_buffer,
-                chunk) != 0)
-            return -1;
-        out->word_pos += chunk;
-        copied += chunk;
+    /* Source sections may interleave; literals finish TEXT after DATA.
+     * Scan the disk stream once per section, using the existing buffer.
+     * Native object mode does not rewrite or move earlier sites. */
+    if (c->obj_extended == 2) {
+        for (sec = DAS_SEC_TEXT; sec <= DAS_SEC_DATA; ++sec) {
+            for (copied = 0U; copied < c->obj_reloc_spill.words; copied += 3U) {
+                if (wordfile_read(&c->obj_reloc_spill, copied,
+                        das_native_output_buffer, 3U) != 0)
+                    return -1;
+                if ((int)(das_native_output_buffer[0] >> 33U) != sec)
+                    continue;
+                if (write_words_host(out->file, das_native_output_buffer, 3U) != 0)
+                    return -1;
+                out->word_pos += 3U;
+            }
+        }
+    } else {
+        copied = 0U;
+        while (copied < c->obj_reloc_spill.words) {
+            chunk = c->obj_reloc_spill.words - copied;
+            if (chunk > DAS_OUTPUT_BUFFER_WORDS)
+                chunk = DAS_OUTPUT_BUFFER_WORDS;
+            if (wordfile_read(&c->obj_reloc_spill, copied,
+                    das_native_output_buffer, chunk) != 0 ||
+                write_words_host(out->file, das_native_output_buffer,
+                    chunk) != 0)
+                return -1;
+            out->word_pos += chunk;
+            copied += chunk;
+        }
     }
     if (c->obj_reloc_spill.words != c->obj_reloc_count * 3U)
         return -1;
-    header[0] = native_obj_magic();
+    header[0] = native_obj_magic(c->obj_extended);
     header[1] = DAS_WORD(text_total(c), c->loc[DAS_SEC_DATA]);
     header[2] = DAS_WORD(c->loc[DAS_SEC_BSS], c->obj_global_count);
     header[3] = DAS_WORD(c->obj_reloc_count, 0U);
@@ -7919,6 +7953,16 @@ static int output_begin_object(struct das_output *out, FILE *file,
     return 0;
 }
 
+static int word36_reloc_order(const void *av, const void *bv)
+{
+    const struct das_obj_reloc *a = av, *b = bv;
+    if (a->loc_sec != b->loc_sec)
+        return a->loc_sec - b->loc_sec;
+    if (a->offset != b->offset)
+        return a->offset < b->offset ? -1 : 1;
+    return 0;
+}
+
 static int output_finish_object(struct das_output *out)
 {
     struct asmctx *c;
@@ -7961,6 +8005,9 @@ static int output_finish_object(struct das_output *out)
             dobj_write_name(out->file, c->obj_globals[i].name) != 0)
             return -1;
     }
+    if (c->obj_extended == 2 && c->obj_reloc_count > 1U)
+        qsort(c->obj_relocs, c->obj_reloc_count,
+              sizeof(*c->obj_relocs), word36_reloc_order);
     for (i = 0U; i < c->obj_reloc_count; i++) {
         struct das_obj_reloc *r;
         das_word_t r0;
@@ -7978,7 +8025,8 @@ static int output_finish_object(struct das_output *out)
     }
     entry_symbol = c->entry_name[0] != 0 ?
         obj_global_find(c, c->entry_name) : 0U;
-    h[0] = dobj_magic_word(c->obj_extended ? "DOBJ2 " : "DOBJ1 ");
+    h[0] = dobj_magic_word(c->obj_extended == 2 ? "DOBJ3 " :
+        c->obj_extended == 1 ? "DOBJ2 " : "DOBJ1 ");
     h[1] = DAS_WORD(text_total(c), c->loc[DAS_SEC_DATA]);
     h[2] = DAS_WORD(c->loc[DAS_SEC_BSS], c->obj_global_count);
     h[3] = DAS_WORD(c->obj_reloc_count, 0U);
@@ -8237,6 +8285,60 @@ static int parse_instruction_word(struct asmctx *c, char *p, unsigned int dot, d
     *reloc = rel;
     return 1;
 }
+/* Explicit WORD36 is integer arithmetic, never an effective address.
+ * Keep the local section anchor separate from the modular addend. */
+static int parse_word36(struct asmctx *c, char *q, unsigned int dot,
+                        das_word_t *w, int *reloc, int radix)
+{
+    char *a, *b, *end;
+    das_word_t anchor, addend;
+    unsigned int index;
+    int sec, kind, r;
+
+    q = skipws(q);
+    if (*q++ != '(' || !(end = strrchr(q, ')')) || *skipws(end + 1))
+        return -1;
+    *end = 0;
+    if (!split2(q, &a, &b) || !*a || !*b ||
+        eval_expr_radix(c, a, dot, radix, &anchor, &r))
+        return -1;
+    kind = c->eval_reloc_kind;
+    sec = c->eval_target_sec;
+    index = c->eval_symbol;
+    if (r && kind == DAS_OBJ_RELOC_LOCAL_RH18) {
+        das_word_t off;
+        if (sec == -1)
+            sec = dot < text_total(c) ? DAS_SEC_TEXT : DAS_SEC_DATA;
+        if (sec < DAS_SEC_TEXT || sec > DAS_SEC_BSS)
+            return -1;
+        off = das_mask36(anchor - sec_base(c, sec));
+        if (off > (sec == DAS_SEC_TEXT ? text_total(c) : c->loc[sec]))
+            return -1;
+        index = (unsigned int)off;
+        anchor = DAS_W(0);
+    } else if (r && kind != DAS_OBJ_RELOC_SYMBOL_RH18)
+        return -1;
+    *reloc = r;
+    if (eval_expr_radix(c, b, dot, radix, &addend, &r) || r)
+        return -1;
+    addend = das_mask36(anchor + addend);
+    c->eval_lh_reloc_kind = 0;
+    *w = addend;
+    if (!*reloc)
+        return 0;
+    if (!c->object_mode || c->obj_extended == 1) {
+        fprintf(stderr, DAS_DIAG("das: WORD36 output\n",
+            "das: WORD36 requires DOBJ3 object output\n"));
+        return -1;
+    }
+    c->obj_extended = 2;
+    c->eval_reloc_kind = DAS_OBJ_RELOC_WORD36;
+    c->eval_target_sec = sec;
+    c->eval_symbol = index;
+    c->eval_addend = addend;
+    return 0;
+}
+
 static int parse_data_word_radix(struct asmctx *, char *, unsigned int,
                                  das_word_t *, int *, int);
 static int
@@ -8278,6 +8380,9 @@ parse_data_word_radix(struct asmctx *c, char *p, unsigned int dot,
         return parse_owgbp_word(c, skipws(q + 5), dot, w, reloc);
     if (pref_i(q, "%EXIND", 6))
         return parse_exind_word(c, skipws(q + 6), dot, w, reloc);
+    if (pref_i(q, "%WORD36", 7) &&
+        (q[7] == '(' || isspace((unsigned char)q[7])))
+        return parse_word36(c, q + 7, dot, w, reloc, default_base);
 #ifndef DAS_NATIVE
     if (pref_i(q, "%GADDR", 6) && (q[6] == '(' || isspace((unsigned char)q[6])))
         return parse_gaddr_word(c, q + 6, dot, w, reloc);
