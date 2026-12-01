@@ -128,8 +128,7 @@ ${NATIVE_BUILD_DIR}/das2.dxr: ${NATIVE_BUILD_DIR}/das2-v1.dobj ${NATIVE_COMMON_O
 install: all
 	mkdir -p "${DESTDIR}${BINDIR}"
 	for f in ${BINARIES}; do \
-		cp "$$f" "${DESTDIR}${BINDIR}/$$f" || exit 1; \
-		chmod 755 "${DESTDIR}${BINDIR}/$$f" || exit 1; \
+		install -m 755 "$$f" "${DESTDIR}${BINDIR}/$$f" || exit 1; \
 	done
 	cd "${DESTDIR}${BINDIR}" && ${LN} das ${ALIAS}
 	mkdir -p "${DESTDIR}${MANUALDIR}"

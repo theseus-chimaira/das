@@ -9,3 +9,14 @@ s6filter
 das2
 
 build-native-v1/
+
+# Additional generated build/test output (v1)
+/das-native.s
+/das-native.dxr.words
+/das1-native.s
+/das1-native.dxr.words
+/das2-native.s
+/das2-native.dxr.words
+*.dobj
+*.pyc
+__pycache__/
