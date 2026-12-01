@@ -126,6 +126,10 @@ ${NATIVE_BUILD_DIR}/das2.dxr: ${NATIVE_BUILD_DIR}/das2-v1.dobj ${NATIVE_COMMON_O
 		${NATIVE_BUILD_DIR}/das2-v1.dobj
 
 install: all
+	$(MAKE) install-built-v1
+
+.PHONY: install-built-v1
+install-built-v1:
 	mkdir -p "${DESTDIR}${BINDIR}"
 	for f in ${BINARIES}; do \
 		install -m 755 "$$f" "${DESTDIR}${BINDIR}/$$f" || exit 1; \
