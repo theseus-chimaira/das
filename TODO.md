@@ -1,5 +1,16 @@
 # DAS TODO
 
+## Current 63-character symbol repair follow-up
+
+DASIR3 preserves 63-character symbols; host correctness accepted.
+Restore the unchanged native image and 16K process budgets, including
+the extra fixed record/cache space. Current native DAS1 process total
+16727 words; the matching baseline already exceeded 16K (16635).
+Use matching DAS/DAS2 binaries for installation. Native guest acceptance
+and physical EXEC peak remain unverified. The KCC source-identifier
+limit is independent of DAS and belongs to KCC work.
+
+
 ## 0. Complete the native DAIMOS guest acceptance
 
 The 68-instruction comment scanner and native 64-word scratch-backed

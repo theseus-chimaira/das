@@ -84,7 +84,7 @@ Important options:
 - "-F" enables the peephole/folding optimizer in host builds.  Resident DAS
   accepts it for command-line compatibility but does not compile the optimizer.
 - "-P" is implemented by the host assembler but is not implemented by the
-  DAIMOS-resident driver.  Resident DAS uses the private file-backed DASIR2
+  DAIMOS-resident driver.  Resident DAS uses the private file-backed DASIR3
   phase transport until a measured benefit justifies adding pipe transport.
 - "-M" prints assembler memory/work statistics.
 - "-L FILE" writes the label map.
@@ -126,3 +126,9 @@ counted hardware read-in block: IOWD, relocated initialized words, and
 final JRST to the entry. The count includes JRST; no software RIM header,
 checksum, or interleaved PDP-6 DATAI is emitted. `--no-go` and blocks
 which wrap the physical address space are refused.
+
+Symbol names are significant through 63 ASCII characters, the existing DOBJ
+length-field limit. Longer names are rejected rather than truncated. Macro
+names reserve one internal prefix character (62 user characters). DASIR3
+uses 19-word symbol spill records; use matching DAS/DAS2 binaries. DOBJ and
+DXR formats are unchanged.

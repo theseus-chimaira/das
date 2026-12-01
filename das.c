@@ -40,7 +40,7 @@ typedef unsigned long long das_word_t;
 #define DAS_WORD_MASK DAS_W(0777777777777)
 #define DAS_HALF_MASK 0777777U
 #define DAS_MAX_LINE 256
-#define DAS_MAX_NAME 39
+#define DAS_MAX_NAME 63 /* DOBJ name length is a six-bit field. */
 #define DAS_CHAR_INPUT_BUFFER 128U
 #define DAS_WORD_INPUT_BUFFER 32U
 #define DAS_OUTPUT_BUFFER_WORDS 64U
@@ -2059,7 +2059,7 @@ static int das_object_mode;
 #define DAS_REPT_IRP 3
 #define DAS_REPT_IRPC 4
 #define DAS_IR_MAGIC DAS_W(0444163516221) /* SIXBIT /DASIR1/ */
-#define DAS_PHASE_MAGIC DAS_W(0444163516222) /* SIXBIT /DASIR2/ */
+#define DAS_PHASE_MAGIC DAS_W(0444163516223) /* SIXBIT /DASIR3/: 19-word symbol records */
 #define DAS_IR_TYPE_SHIFT 30U
 #define DAS_IR_TYPE_MASK 077U
 #define DAS_IR_COUNT_MASK DAS_W(07777777777)
@@ -2864,7 +2864,7 @@ static void sym_record_pack(das_word_t record[DAS_SYM_RECORD_WORDS],
 
     len = (unsigned int)strlen(name);
     if (len > DAS_MAX_NAME)
-        len = DAS_MAX_NAME;
+        die("symbol name too long");
     record[0] = ((value >> 18U) & DAS_HALF_MASK) << 18U |
         (das_word_t)(next & DAS_HALF_MASK);
     record[1] = hash;
@@ -3610,7 +3610,7 @@ static void das_format_octal(char *out, das_word_t value)
     *p = 0;
 }
 
-/* All snapshot callers provide at least DAS_MAX_NAME+1 bytes (40).
+/* All snapshot callers provide at least DAS_MAX_NAME+1 bytes.
  * The seven-character prefix plus an unsigned 36-bit decimal generation
  * needs no more than 18 bytes including its terminator.  Format directly
  * into the caller's buffer, without an intermediate name and copy.
@@ -4396,6 +4396,10 @@ static struct expr_value parse_expr_primary(struct expr_state *st)
     return out;
 
 resolve_name:
+    if (isname((unsigned char)*q)) {
+        expr_error(st, "symbol name too long in expression");
+        return out;
+    }
     /* Numeric locals and ordinary symbols have different lookup policies,
      * but their token terminator and five-field result return are shared. */
     tok[n] = 0;
@@ -5862,7 +5866,7 @@ static int opt_label_is_indexed_xct_target(struct asmctx *c,
         return 0;
     n = parsed->label_len;
     if (n > DAS_MAX_NAME)
-        n = DAS_MAX_NAME;
+        return 0;
     memcpy(name, parsed->label, n);
     name[n] = 0;
     return find_indexed_xct_marker(c, name);
@@ -6695,6 +6699,14 @@ static int pass1_line(struct asmctx *c, char *line, int *sec)
 
     if (parse_line_head(c, line, &parsed) == 0)
         return 0;
+    /* Reject before optimizer decisions or symbol insertion. Never alias
+     * distinct labels by truncating their spelling. */
+    if (parsed.label_len > DAS_MAX_NAME) {
+        fprintf(stderr, DAS_DIAG("das: long symbol\n",
+            "das: symbol name too long: %.*s\n"),
+            (int)parsed.label_len, parsed.label);
+        return 1;
+    }
 #if DAS_ENABLE_OPTIMIZER
     if (opt_indexed_xct_symbol(&parsed, name, sizeof(name)))
         mark_indexed_xct_target(c, "");
@@ -6727,8 +6739,6 @@ static int pass1_line(struct asmctx *c, char *line, int *sec)
 #endif
     if (parsed.label != 0) {
         n = parsed.label_len;
-        if (n > DAS_MAX_NAME)
-            n = DAS_MAX_NAME;
         memcpy(name, parsed.label, n);
         name[n] = 0;
         {
@@ -6885,6 +6895,11 @@ static int pass1_line(struct asmctx *c, char *line, int *sec)
         }
         return 0;
     case DAS_TOK_ENTRY:
+        if (strlen(parsed.rest) > DAS_MAX_NAME) {
+            fprintf(stderr, DAS_DIAG("das: long entry\n",
+                "das: entry symbol name too long: %s\n"), parsed.rest);
+            return 1;
+        }
         strcopy(c->entry_name, parsed.rest, sizeof(c->entry_name));
 #ifndef DAS_NATIVE
         if (c->object_mode && c->entry_name[0] != 0)
@@ -11896,7 +11911,7 @@ static int pass2_phase_stream(struct asmctx *c, struct host_word_input *in,
 
         if (phase_read_line_record(in, &line_words, line, &type) != 0) {
             fprintf(stderr, DAS_DIAG("das2: bad ir\n",
-                "das2: malformed private DASIR2 line stream\n"));
+                "das2: malformed private DASIR3 line stream\n"));
             return 1;
         }
         if (type == DAS_IR_RESET) {
@@ -11917,7 +11932,7 @@ static int pass2_phase_stream(struct asmctx *c, struct host_word_input *in,
         }
         if (type != DAS_IR_LINE) {
             fprintf(stderr, DAS_DIAG("das2: bad ir\n",
-                "das2: invalid private DASIR2 line record\n"));
+                "das2: invalid private DASIR3 line record\n"));
             return 1;
         }
         if (pass2_line(c, line, sec, loc, out) != 0)
@@ -12009,7 +12024,7 @@ static int assemble_phase1_stream(const char *infile, const char *outfile,
     store_close(c);
     if (rc != 0) {
         fprintf(stderr, DAS_DIAG("das: phase write\n",
-            "das: cannot write private DASIR2 phase stream\n"));
+            "das: cannot write private DASIR3 phase stream\n"));
         return 1;
     }
     return 0;
@@ -12076,7 +12091,7 @@ static int assemble_phase2_stream(FILE *f, const char *outfile)
 #endif
     if (phase_import_state(c, &input, &line_words) != 0) {
         fprintf(stderr, DAS_DIAG("das2: bad ir\n",
-            "das2: malformed private DASIR2 phase state\n"));
+            "das2: malformed private DASIR3 phase state\n"));
         store_close(c);
         return 1;
     }
@@ -12163,7 +12178,7 @@ static int assemble_phase2_stream(FILE *f, const char *outfile)
         (phase_get_header(&input, DAS_PHASE_END, &end_count) != 0 ||
          end_count != 0U)) {
         fprintf(stderr, DAS_DIAG("das2: bad ir\n",
-            "das2: malformed private DASIR2 stream ending\n"));
+            "das2: malformed private DASIR3 stream ending\n"));
         rc = 1;
     }
     if (rc == 0)

@@ -1,5 +1,28 @@
 # DAS current status
 
+## 2026-12-01: 63-character symbol identity (DASIR3)
+
+DAS previously silently truncated labels at 39 characters, causing
+collisions between valid C99 identifiers emitted intact by GCC. Match
+the existing DOBJ six-bit length limit of 63. Preserve full spelling
+in lookup, cache, scratch records, optimizer checks, global names and
+entry selection. Reject overlength definitions and references, never
+truncate. Macro internal key prefix leaves 62 user characters.
+Private phase stream DASIR3 uses 19-word symbol records (previously
+13); old streams rejected. DOBJ/DXR public formats unchanged.
+
+44/44 GCC identifier-limit cells now pass (previously 0/44); all 22
+KCC cells still fail before assembly because KCC truncates identifiers.
+Host long-symbol, DOBJ/DARC/DLINK, file/pipe phase, optimizer, bounded
+stream and mocked native symbol storage checks pass. KCC policy 282/282,
+673 rejected controls. Native driver and both phases build and validate
+as DXR. Native DAS1 image/BSS/stack process total 16727 words, baseline
+16635 (+92); DAS2 15122, baseline 15050 (+72); driver unchanged 1405.
+Strict image and 16K process acceptance remain unmet, no gates changed.
+Host matched das/das2 pair staged, shared prefix unchanged. See
+pdp10-doc/TOOLCHAIN/DAS-LONG-IDENTIFIERS-20261201-V1.MD.
+
+
 ## 2026-11-23 v1884: phase basename and strict 16K process check
 
 For the standard `PROGRAM.DXR` output, DAS1 now creates `PROGRAM.D2R`
