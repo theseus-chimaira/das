@@ -1865,6 +1865,9 @@ enum das_token {
     DAS_TOK_ALIGN,
     DAS_TOK_GLOBAL,
     DAS_TOK_EXTERN
+#ifndef DAS_NATIVE
+    , DAS_TOK_ABI
+#endif
 };
 struct das_parsed_line {
     char *label;
@@ -1978,6 +1981,9 @@ struct asmctx {
 #endif
     char entry_name[DAS_MAX_NAME + 1];
     int object_mode;
+#ifndef DAS_NATIVE
+    unsigned int integer_abi; /* 0: untagged, 71 or 72 (decimal). */
+#endif
 #if !defined(DAS_NATIVE_PHASE1_ONLY)
     int obj_extended; /* 0: DOBJ1, 1: DOBJ2, 2: DOBJ3 */
 #endif
@@ -2360,6 +2366,9 @@ static das_word_t token_key(const char *s)
 static enum das_token classify_token(struct asmctx *c, const char *key)
 {
     static const das_word_t table[] = {
+#ifndef DAS_NATIVE
+        DAS_TOKEN_ENTRY(DAS_KEY3('A','B','I'), DAS_TOK_ABI),
+#endif
         DAS_TOKEN_ENTRY(DAS_KEY5('A','L','I','G','N'), DAS_TOK_ALIGN),
         DAS_TOKEN_ENTRY(DAS_KEY5('A','S','C','I','I'), DAS_TOK_ASCII),
         DAS_TOKEN_ENTRY(DAS_KEY5('A','S','C','I','Z'), DAS_TOK_ASCIZ),
@@ -5094,6 +5103,9 @@ static int parsed_word_count(struct asmctx *c, struct das_parsed_line *line,
     case DAS_TOK_BSS:
     case DAS_TOK_PSECT:
     case DAS_TOK_DIRECTIVE:
+#ifndef DAS_NATIVE
+    case DAS_TOK_ABI:
+#endif
     case DAS_TOK_NO_WORDS:
     case DAS_TOK_ENTRY:
     case DAS_TOK_GLOBAL:
@@ -6690,6 +6702,24 @@ static int pass1_assignment(struct asmctx *c,
     return 0;
 }
 
+#ifndef DAS_NATIVE
+/* Integer ABI is object metadata, never a text/data word.  Source replay
+ * may see the same tag more than once, but contradictory tags are errors. */
+static int set_integer_abi(struct asmctx *c, const char *arg)
+{
+    unsigned int abi;
+    if (streqi(arg, "native71")) abi = 71U;
+    else if (streqi(arg, "raw72")) abi = 72U;
+    else abi = 0U;
+    if (abi != 0U && (c->integer_abi == 0U || c->integer_abi == abi)) {
+        c->integer_abi = abi;
+        return 0;
+    }
+    fprintf(stderr, "das: invalid or conflicting integer ABI: %s\n", arg);
+    return 1;
+}
+#endif
+
 static int pass1_line(struct asmctx *c, char *line, int *sec)
 {
     struct das_parsed_line parsed;
@@ -6879,6 +6909,10 @@ static int pass1_line(struct asmctx *c, char *line, int *sec)
     case DAS_TOK_PSECT:
         *sec = psect_to_sec(parsed.rest, *sec);
         return 0;
+#ifndef DAS_NATIVE
+    case DAS_TOK_ABI:
+        return set_integer_abi(c, parsed.rest);
+#endif
     case DAS_TOK_DIRECTIVE:
         /* .DIRECTIVE KL10 selects KL10 extended instruction syntax in
          * MACRO-10 input.  DAS already accepts those opcodes unless
@@ -8042,9 +8076,12 @@ static int output_finish_object(struct das_output *out)
         obj_global_find(c, c->entry_name) : 0U;
     h[0] = dobj_magic_word(c->obj_extended == 2 ? "DOBJ3 " :
         c->obj_extended == 1 ? "DOBJ2 " : "DOBJ1 ");
+    /* The A suffix makes unaware readers reject the extension. */
+    if (c->integer_abi != 0U)
+        h[0] |= (das_word_t)('A' - ' ');
     h[1] = DAS_WORD(text_total(c), c->loc[DAS_SEC_DATA]);
     h[2] = DAS_WORD(c->loc[DAS_SEC_BSS], c->obj_global_count);
-    h[3] = DAS_WORD(c->obj_reloc_count, 0U);
+    h[3] = DAS_WORD(c->obj_reloc_count, c->integer_abi);
     h[4] = DAS_WORD(0U, entry_symbol);
     if (output_seek_raw(out, 0U) != 0)
         return -1;
@@ -11678,6 +11715,10 @@ static int pass2_line(struct asmctx *c, char *line, int *sec,
     case DAS_TOK_PSECT:
         *sec = psect_to_sec(parsed.rest, *sec);
         return 0;
+#ifndef DAS_NATIVE
+    case DAS_TOK_ABI:
+        return set_integer_abi(c, parsed.rest);
+#endif
     case DAS_TOK_DIRECTIVE:
         if (!streqi(parsed.key, "DIRECTIVE") ||
             !streqi(parsed.rest, "KL10") || das_strict_base) {
