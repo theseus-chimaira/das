@@ -1,5 +1,17 @@
 # DAS TODO
 
+## Native toolchain bootstrap acceptance
+
+After the native KCC two-generation build passes, stage DAS sources and
+the required DAIMOS headers and startup objects in a full 256K guest.
+Compile DAS, DAS1 and DAS2 with the newly built native KCC, assemble
+with native DAS, and link with native DLINK. Install the three resulting
+images together inside the guest, rebuild from clean sources, and
+compare assembly, object and DXR artifacts exactly. Exercise the new
+assembler on compiler sources, relocation fixtures and large objects.
+Keep the independent resident image/16K optimization gates unchanged.
+No host compilation or assembly may substitute for either native build.
+
 ## Current 63-character symbol repair follow-up
 
 DASIR3 preserves 63-character symbols; host correctness accepted.

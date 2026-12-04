@@ -2288,6 +2288,34 @@ static void das_note_work(struct asmctx *c, unsigned int relmap_words)
         c->peak_work_words = words;
 }
 static void strcopy(char *d, const char *s, size_t n) { if (!n) return; while (n > 1 && *s) { *d++ = *s++; n--; } *d = 0; }
+/* Keep standard output suffixes in separate private-name families.
+ * DOBJ uses .Oxx, DXR uses .Dxx; neither family increases the basename
+ * length. Arbitrary output suffixes retain the historical append rule.
+ * The phase transport and every spill file must use the same rule.
+ */
+#if defined(DAS_NATIVE) || !defined(DAS_PHASE2_PROGRAM)
+static int private_path_make_v1(const char *base, char *path, size_t cap,
+                                const char *suffix)
+{
+    size_t n = strlen(base);
+    const char *dot = strrchr(base, '.');
+    int object = 0;
+
+    if (dot != NULL && strcmp(dot, ".DOBJ") == 0) {
+        n -= 5U;
+        object = 1;
+    } else if (dot != NULL && strcmp(dot, ".DXR") == 0)
+        n -= 4U;
+    /* All internal suffixes are four characters including the dot. */
+    if (n + 4U >= cap)
+        return -1;
+    memcpy(path, base, n);
+    memcpy(path + n, suffix, 5U);
+    if (object)
+        path[n + 1U] = 'O';
+    return 0;
+}
+#endif
 static size_t char_distance(const char *first, const char *last)
 {
     size_t n;
@@ -2902,16 +2930,8 @@ static void sym_record_unpack(
  * contents are dead during store initialization and after source replay. */
 static int scratch_path(const char *base, const char *suffix)
 {
-    size_t bn;
-    size_t sn;
-
-    bn = strlen(base);
-    sn = strlen(suffix);
-    if (bn + sn > KPATH_MAX_CHARS)
-        return -1;
-    memcpy(das_native_tmp, base, bn);
-    memcpy(das_native_tmp + bn, suffix, sn + 1U);
-    return 0;
+    return private_path_make_v1(base, das_native_tmp,
+        KPATH_MAX_CHARS + 1U, suffix);
 }
 
 static int scratch_open(struct das_wordfile *wf, const char *base,
@@ -3844,7 +3864,10 @@ static int lit_find_text(struct asmctx *c, const char *expr,
 #if defined(DAS_NATIVE_PHASE1_ONLY)
     record = das_native_rept_record;
 #else
-    record = das_native_output_buffer;
+    /* The packed phase-line payload is dead after it is decoded into
+     * das_native_line. The output queue may still contain instructions
+     * awaiting a 64-word flush; never use that queue for literal I/O. */
+    record = das_native_phase_line;
 #endif
     tmp = das_native_tmp;
 #endif
@@ -12200,6 +12223,28 @@ static int pass2_phase_stream(struct asmctx *c, struct host_word_input *in,
 
 #endif
 
+#ifdef DAS_NATIVE
+/* DOBJ section lengths are independent 18-bit fields, not a loaded
+ * process image. Check before serialization (including phase replay).
+ * Keep the existing direct-DXR process policy separate. */
+static void native_check_output_size_v1(struct asmctx *c)
+{
+    unsigned int text = c->loc[DAS_SEC_TEXT];
+    unsigned int data = c->loc[DAS_SEC_DATA];
+    unsigned int bss = c->loc[DAS_SEC_BSS];
+
+    if (text > DAS_HALF_MASK ||
+        c->lit_store.image_words > DAS_HALF_MASK - text ||
+        data > DAS_HALF_MASK || bss > DAS_HALF_MASK)
+        die("output section exceeds 18-bit format limit");
+    if (!c->object_mode &&
+        (text_total(c) + data > EXEC_DXR_MAX_IMAGE_WORDS ||
+         bss > EXEC_DXR_MAX_BSS_WORDS ||
+         text_total(c) + data + bss + EXEC_DXR_STACK_WORDS > 040000U))
+        die("output exceeds native DXR process limit");
+}
+#endif
+
 #if !defined(DAS_NATIVE_PHASE2_ONLY)
 #ifndef DAS_PHASE2_PROGRAM
 static int assemble_phase1_stream(const char *infile, const char *outfile,
@@ -12266,11 +12311,7 @@ static int assemble_phase1_stream(const char *infile, const char *outfile,
     c->relmap_words = reloc_words;
     das_note_work(c, reloc_words);
 #ifdef DAS_NATIVE
-    if (image_words > EXEC_DXR_MAX_IMAGE_WORDS ||
-        c->loc[DAS_SEC_BSS] > EXEC_DXR_MAX_BSS_WORDS ||
-        image_words + c->loc[DAS_SEC_BSS] +
-            EXEC_DXR_STACK_WORDS > 040000U)
-        die("output exceeds native DXR process limit");
+    native_check_output_size_v1(c);
 #endif
     rc = phase_export_stream(c, phaseout) != 0;
     store_close(c);
@@ -12348,6 +12389,7 @@ static int assemble_phase2_stream(FILE *f, const char *outfile)
         return 1;
     }
 #ifdef DAS_NATIVE
+    native_check_output_size_v1(c);
     if (c->object_mode) {
         if (scratch_open(&c->obj_reloc_spill, outfile, ".DOR") != 0) {
             store_close(c);
@@ -12606,11 +12648,7 @@ static int assemble_file(const char *infile, const char *outfile,
     das_note_work(c, reloc_words);
 #endif
 #ifdef DAS_NATIVE
-    if (image_words > EXEC_DXR_MAX_IMAGE_WORDS ||
-        c->loc[DAS_SEC_BSS] > EXEC_DXR_MAX_BSS_WORDS ||
-        image_words + c->loc[DAS_SEC_BSS] +
-            EXEC_DXR_STACK_WORDS > 040000U)
-        die("output exceeds native DXR process limit");
+    native_check_output_size_v1(c);
     relmap = 0;
 #else
     relmap = 0;
@@ -12736,20 +12774,9 @@ static void usage(void)
 #ifndef DAS_PHASE2_PROGRAM
 static int phase_path_make(const char *outfile, char *path, size_t cap)
 {
-    size_t n;
-
-    n = strlen(outfile);
-    /* Reuse the output basename: PROGRAM.DXR -> PROGRAM.D2R.
-     * Other suffixes retain the existing append behavior, so an output
-     * explicitly named PROGRAM.D2R cannot collide with its phase file. */
-    if (n >= 4U && strcmp(outfile + n - 4U, ".DXR") == 0)
-        n -= 4U;
-    if (n + 4U >= cap)
-        return -1;
-    memcpy(path, outfile, n);
-    strcopy(path + n, ".D2R", cap - n);
-    return 0;
+    return private_path_make_v1(outfile, path, cap, ".D2R");
 }
+
 #endif
 
 #ifndef DAS_PHASE2_PROGRAM
@@ -13124,10 +13151,6 @@ int das_native_main(int argc, kword_t **argv)
 #if !defined(DAS_NATIVE_PHASE2_ONLY)
     int input_format;
 #endif
-#if defined(DAS_NATIVE_PHASE1_ONLY) || defined(DAS_NATIVE_PHASE2_ONLY)
-    size_t n;
-    char *suffix;
-#endif
 
     /*
      * Native phases use explicit files and compact stderr diagnostics.  Release
@@ -13190,16 +13213,8 @@ int das_native_main(int argc, kword_t **argv)
     if (!have_out)
         return 1;
     if (!have_in) {
-        n = strlen(out);
-        if (n + 4U > SYS_RUN_PATH_MAX_CHARS)
+        if (private_path_make_v1(out, in, sizeof(in), ".D2R") != 0)
             return 1;
-        strcopy(in, out, sizeof(in));
-        /* Reuse an existing byte pointer; indexed byte-pointer arithmetic
-         * costs native PDP-6 code words. */
-        suffix = strrchr(in, '.');
-        if (suffix == 0 || strcmp(suffix, ".DXR") != 0)
-            suffix = strchr(in, 0);
-        strcopy(suffix, ".D2R", sizeof(in) - n);
         have_in = 1;
     }
 #else
@@ -13207,15 +13222,8 @@ int das_native_main(int argc, kword_t **argv)
         return 1;
 #endif
 #if defined(DAS_NATIVE_PHASE1_ONLY)
-    n = strlen(out);
-    if (n + 4U > KPATH_MAX_CHARS)
+    if (private_path_make_v1(out, phase, sizeof(phase), ".D2R") != 0)
         return 1;
-    strcopy(phase, out, sizeof(phase));
-    /* Match DAS2's output-basename rule without byte-pointer offsets. */
-    suffix = strrchr(phase, '.');
-    if (suffix == 0 || strcmp(suffix, ".DXR") != 0)
-        suffix = strchr(phase, 0);
-    strcopy(suffix, ".D2R", sizeof(phase) - n);
     (void)remove(phase);
     rc = assemble_phase1_file(in, out, phase, input_format);
     if (rc != 0 || !chain_phase2)
