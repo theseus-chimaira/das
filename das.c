@@ -1978,6 +1978,7 @@ struct asmctx {
     unsigned int opt_prev_lshr_count;
     unsigned int opt_skip_next;
     unsigned int opt_current_may_be_skipped;
+    unsigned int opt_relative_seen;
 #endif
     char entry_name[DAS_MAX_NAME + 1];
     int object_mode;
@@ -2077,6 +2078,8 @@ static int das_object_mode;
 #define DAS_PHASE_LITERALS 6U
 #define DAS_PHASE_LINES 7U
 #define DAS_PHASE_END 8U
+/* Host-only IR record: keep this source word at its relative position. */
+#define DAS_IR_LAYOUT_LINE 9U
 #define DAS_PHASE_STATE_WORDS 16U
 #define DAS_PHASE_F_OPTIMIZE 000001U
 #define DAS_PHASE_F_STRICT_BASE 000002U
@@ -5441,6 +5444,7 @@ static void opt_reset(struct asmctx *c)
     c->opt_pending_push_kind = 0U;
     c->opt_prev_mem = 0U;
     c->opt_prev_store = 0U;
+    c->opt_prev_lshr = 0U;
     for (i = 0U; i < 16U; i++)
         c->opt_value[i] = i;
 }
@@ -6738,6 +6742,9 @@ static int pass1_line(struct asmctx *c, char *line, int *sec)
         return 1;
     }
 #if DAS_ENABLE_OPTIMIZER
+    if (das_optimize && parsed.stmt != 0
+            && opt_operand_uses_dot(parsed.rest))
+        c->opt_relative_seen = 1U;
     if (opt_indexed_xct_symbol(&parsed, name, sizeof(name)))
         mark_indexed_xct_target(c, "");
     if (opt_jump_jrst_next_label(c, &parsed)) {
@@ -9214,7 +9221,11 @@ static int ir_store_read_line(struct asmctx *c, unsigned int *pos,
     (*pos)++;
     *type = (unsigned int)((header >> DAS_IR_TYPE_SHIFT) &
         DAS_IR_TYPE_MASK);
-    if (*type != DAS_IR_LINE) {
+    if (*type != DAS_IR_LINE
+#if DAS_ENABLE_OPTIMIZER
+            && *type != DAS_IR_LAYOUT_LINE
+#endif
+            ) {
         line[0] = 0;
         return 0;
     }
@@ -9272,7 +9283,7 @@ static int ir_indexed_xct_targets(struct asmctx *c, int mark)
     while (pos < c->ir_spill.words) {
         if (ir_store_read_line(c, &pos, line, &type) != 0)
             return -1;
-        if (type != DAS_IR_LINE)
+        if (type != DAS_IR_LINE && type != DAS_IR_LAYOUT_LINE)
             continue;
         if (parse_line_head(c, line, &parsed) == 0)
             continue;
@@ -9352,12 +9363,186 @@ static int pass1_replay_ir(struct asmctx *c)
 #endif
             continue;
         }
-        if (type != DAS_IR_LINE)
+        if (type == DAS_IR_LAYOUT_LINE) {
+            opt_reset(c);
+            c->opt_skip_next |= DAS_OPT_GUARD_NEXT;
+        } else if (type != DAS_IR_LINE)
             return 1;
         if (source_advance(c) || pass1_line(c, line, &sec) != 0)
             return 1;
     }
     return 0;
+}
+
+/* A fixed displacement from the location counter denotes a physical
+ * word, not a symbol that can be relocated after a peephole removes words.
+ * Record its inclusive span in the unoptimized section layout.  Unknown
+ * expressions (e.g. indexed or literal-pool targets) have no provable
+ * span, so preserve the entire unit in that exceptional case. */
+struct opt_layout_line {
+    unsigned int record, sec, first, last, variable_padding;
+};
+struct opt_layout_span {
+    unsigned int sec, first, last;
+};
+
+static int opt_relative_offset(const char *operand, long *offset)
+{
+    const char *p = operand;
+    unsigned long n = 0;
+    int negative;
+    if (!p || *p++ != '.')
+        return 0;
+    while (isspace((unsigned char)*p)) p++;
+    if (!*p) { *offset = 0; return 1; }
+    if (*p != '+' && *p != '-') return 0;
+    negative = *p++ == '-';
+    while (isspace((unsigned char)*p)) p++;
+    if (*p < '0' || *p > '7') return 0;
+    while (*p >= '0' && *p <= '7') {
+        n = n * 8UL + (unsigned long)(*p++ - '0');
+        if (n > DAS_HALF_MASK) return 0;
+    }
+    while (isspace((unsigned char)*p)) p++;
+    if (*p) return 0;
+    *offset = negative ? -(long)n : (long)n;
+    return 1;
+}
+
+static int opt_layout_span_compare(const void *av, const void *bv)
+{
+    const struct opt_layout_span *a = av, *b = bv;
+    if (a->sec != b->sec) return a->sec < b->sec ? -1 : 1;
+    if (a->first != b->first) return a->first < b->first ? -1 : 1;
+    return 0;
+}
+
+static int pass1_mark_relative_layout(struct asmctx *c)
+{
+    struct opt_layout_line *lines = NULL;
+    struct opt_layout_span *spans = NULL;
+    size_t nl = 0, ns = 0, lc = 0, sc = 0, i, j;
+    size_t cursor[4] = {0, 0, 0, 0};
+    unsigned int pos = 1U, type, record, first;
+    int sec = DAS_SEC_TEXT, oldsec, unknown = 0, rc = 1;
+    int saved_optimize = das_optimize;
+    char line[DAS_MAX_LINE];
+    struct das_parsed_line parsed;
+
+    pass1_reset_semantics_for_ir_replay(c);
+    das_optimize = 0;
+    while (pos < c->ir_spill.words) {
+        long offset = 0, target;
+        int relative = 0, known = 0, variable_padding = 0;
+        record = pos;
+        if (ir_store_read_line(c, &pos, line, &type) != 0) goto done;
+        if (type != DAS_IR_LINE) continue;
+        oldsec = sec;
+        first = c->loc[sec];
+        if (parse_line_head(c, line, &parsed) && parsed.stmt != 0) {
+            variable_padding = parsed.token == DAS_TOK_ALIGN
+                || parsed.token == DAS_TOK_ORG
+                || parsed.token == DAS_TOK_BLOCK
+                || parsed.token == DAS_TOK_SPACE
+                || parsed.token == DAS_TOK_BYTE;
+        }
+        if (parsed.stmt != 0 && opt_operand_uses_dot(parsed.rest)) {
+            relative = 1;
+            /* JRST and other implicit-AC forms have no parsed operand
+             * pointer; their complete operand is in rest. */
+            known = parsed.token == DAS_TOK_OTHER
+                && opt_relative_offset(parsed.has_operand_ac
+                    ? parsed.operand : parsed.rest, &offset);
+        }
+        if (source_advance(c) || pass1_line(c, line, &sec) != 0) goto done;
+        if (c->loc[oldsec] < first) unknown = 1;
+        if (nl == lc) {
+            struct opt_layout_line *next;
+            lc = lc ? lc * 2U : 128U;
+            next = realloc(lines, lc * sizeof(*lines));
+            if (!next) goto done;
+            lines = next;
+        }
+        lines[nl].record = record;
+        lines[nl].sec = (unsigned int)oldsec;
+        lines[nl].first = first;
+        lines[nl].variable_padding = (unsigned int)variable_padding;
+        lines[nl++].last = c->loc[oldsec];
+        if (!relative) continue;
+        target = (long)first + offset;
+        if (!known || target < 0 || target > (long)DAS_HALF_MASK
+                || c->loc[oldsec] != first + 1U) {
+            unknown = 1;
+            continue;
+        }
+        if (ns == sc) {
+            struct opt_layout_span *next;
+            sc = sc ? sc * 2U : 16U;
+            next = realloc(spans, sc * sizeof(*spans));
+            if (!next) goto done;
+            spans = next;
+        }
+        spans[ns].sec = (unsigned int)oldsec;
+        spans[ns].first = target < (long)first ? (unsigned int)target : first;
+        spans[ns++].last = target > (long)first ? (unsigned int)target : first;
+    }
+    /* Targets outside ordinary section words may refer to a literal or
+     * another section.  Do not assume a section-local span for those. */
+    for (i = 0; i < ns; i++)
+        if (spans[i].last >= c->loc[spans[i].sec]) unknown = 1;
+    if (ns) qsort(spans, ns, sizeof(*spans), opt_layout_span_compare);
+    for (i = 0, j = 0; i < ns; i++) {
+        if (j && spans[j-1].sec == spans[i].sec
+                && spans[j-1].last + 1U >= spans[i].first) {
+            if (spans[i].last > spans[j-1].last)
+                spans[j-1].last = spans[i].last;
+        } else spans[j++] = spans[i];
+    }
+    ns = j;
+    /* A fold before a relative branch can change the padding inserted by
+     * a directive inside its span. Preserve the unit when fixed distance
+     * cannot be proved independently of that padding. */
+    for (i = 0; !unknown && i < nl; i++) {
+        if (!lines[i].variable_padding) continue;
+        for (j = 0; j < ns; j++) {
+            if (lines[i].sec == spans[j].sec
+                    && lines[i].first <= spans[j].last
+                    && lines[i].last >= spans[j].first) {
+                unknown = 1;
+                break;
+            }
+        }
+    }
+    for (i = 0; i < nl; i++) {
+        das_word_t header;
+        int guard = unknown;
+        /* Also protect labels at the target, so a preceding deferred
+         * branch cannot be folded into the protected word. */
+        j = cursor[lines[i].sec];
+        while (!guard && j < ns
+                && (spans[j].sec < lines[i].sec
+                    || (spans[j].sec == lines[i].sec
+                        && spans[j].last < lines[i].first)))
+            j++;
+        cursor[lines[i].sec] = j;
+        if (!guard && j < ns && spans[j].sec == lines[i].sec
+                && (lines[i].last > spans[j].first
+                    || (lines[i].first == lines[i].last
+                        && lines[i].first >= spans[j].first)))
+            guard = 1;
+        if (!guard) continue;
+        if (wordfile_read(&c->ir_spill, lines[i].record, &header, 1U)) goto done;
+        header = (header & DAS_HALF_MASK)
+            | ((das_word_t)DAS_IR_LAYOUT_LINE << DAS_IR_TYPE_SHIFT);
+        if (wordfile_seek(&c->ir_spill, lines[i].record)
+                || wordfile_write(&c->ir_spill, &header, 1U)) goto done;
+    }
+    rc = 0;
+done:
+    free(lines);
+    free(spans);
+    das_optimize = saved_optimize;
+    return rc;
 }
 
 /* The expanded IR is already available after pass 1.  If it contains an
@@ -9367,13 +9552,15 @@ static int pass1_replay_ir(struct asmctx *c)
  * that do not use indexed XCT dispatch. */
 static int pass1_replay_indexed_xct(struct asmctx *c)
 {
-    /* The empty marker is an internal sentinel set while the normal pass
-     * parses an indexed XCT.  Sources without indexed XCT avoid even an IR
-     * scan, preserving the normal fast path and parser-work accounting. */
-    if (!find_indexed_xct_marker(c, ""))
+    /* Sources without indexed XCT or relative location references keep
+     * the normal fast path and parser-work accounting. */
+    int indexed = find_indexed_xct_marker(c, "");
+    if (!indexed && !c->opt_relative_seen)
         return 0;
+    if (c->opt_relative_seen && pass1_mark_relative_layout(c))
+        return 1;
     pass1_reset_semantics_for_ir_replay(c);
-    if (ir_indexed_xct_targets(c, 1) <= 0)
+    if (indexed && ir_indexed_xct_targets(c, 1) <= 0)
         return 1;
     return pass1_replay_ir(c);
 }
@@ -11869,6 +12056,16 @@ static int pass2_ir(struct asmctx *c, int *sec, unsigned int loc[4],
 #endif
             continue;
         }
+#if DAS_ENABLE_OPTIMIZER
+        if (type == DAS_IR_LAYOUT_LINE) {
+            if (pass2_emit_pending_jump_jrst(c, sec, loc, out) != 0 ||
+                pass2_emit_pending_jrst(c, sec, loc, out) != 0)
+                return 1;
+            opt_reset(c);
+            c->opt_skip_next |= DAS_OPT_GUARD_NEXT;
+            type = DAS_IR_LINE;
+        }
+#endif
         if (type != DAS_IR_LINE) {
             fprintf(stderr, DAS_DIAG("das: bad ir\n",
                 "das: invalid private DASIR1 phase record\n"));
@@ -11905,7 +12102,11 @@ static int phase_read_line_record(struct host_word_input *in,
     (*remaining)--;
     *type = (unsigned int)((header >> DAS_IR_TYPE_SHIFT) &
         DAS_IR_TYPE_MASK);
-    if (*type != DAS_IR_LINE) {
+    if (*type != DAS_IR_LINE
+#if DAS_ENABLE_OPTIMIZER
+            && *type != DAS_IR_LAYOUT_LINE
+#endif
+            ) {
         line[0] = 0;
         return 0;
     }
@@ -11971,6 +12172,16 @@ static int pass2_phase_stream(struct asmctx *c, struct host_word_input *in,
 #endif
             continue;
         }
+#if DAS_ENABLE_OPTIMIZER
+        if (type == DAS_IR_LAYOUT_LINE) {
+            if (pass2_emit_pending_jump_jrst(c, sec, loc, out) != 0 ||
+                pass2_emit_pending_jrst(c, sec, loc, out) != 0)
+                return 1;
+            opt_reset(c);
+            c->opt_skip_next |= DAS_OPT_GUARD_NEXT;
+            type = DAS_IR_LINE;
+        }
+#endif
         if (type != DAS_IR_LINE) {
             fprintf(stderr, DAS_DIAG("das2: bad ir\n",
                 "das2: invalid private DASIR3 line record\n"));
