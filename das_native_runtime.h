@@ -12,7 +12,25 @@
 #define DAS_NATIVE_PATH_MAX_CHARS SYS_RUN_PATH_MAX_CHARS
 #define KPATH_MAX_CHARS DAS_NATIVE_PATH_MAX_CHARS
 
-static int das_native_diag(unsigned int code)
+/* Resident shared routines use external linkage only in staged builds.
+ * Prefix libc-like names to keep the host test ABI independent of libc. */
+#ifdef DAS_NATIVE_STAGE
+#define DAS_RESIDENT_FN
+#define fclose das_res_fclose_v1
+#define fopen das_res_fopen_v1
+#define fseek das_res_fseek_v1
+#define remove das_res_remove_v1
+#define strchr das_res_strchr_v1
+#define strcmp das_res_strcmp_v1
+#define strlen das_res_strlen_v1
+#define strrchr das_res_strrchr_v1
+#else
+#define DAS_RESIDENT_FN static
+#endif
+
+#if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 0
+#if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 0
+DAS_RESIDENT_FN int das_native_diag(unsigned int code)
 {
     unsigned int shift;
     int rc;
@@ -32,6 +50,10 @@ static int das_native_diag(unsigned int code)
         rc = dsys_writechar(DSYS_STDERR, '\n');
     return rc;
 }
+#endif /* native stage */
+#else
+extern int das_native_diag(unsigned int code);
+#endif /* resident shared routine */
 
 #ifndef NULL
 #define NULL 0
@@ -54,10 +76,21 @@ typedef struct das_native_file {
 } FILE;
 
 #define DAS_NATIVE_FILE_SLOTS 12U
+/* All stage modules use the resident FILE table. No FILE object may
+ * have overlay lifetime, even when opened by a stage. */
+#if defined(DAS_NATIVE_STAGE) && DAS_NATIVE_STAGE != 0
+extern FILE das_native_files[DAS_NATIVE_FILE_SLOTS];
+extern FILE das_native_stderr;
+#elif defined(DAS_NATIVE_STAGE)
+FILE das_native_files[DAS_NATIVE_FILE_SLOTS];
+FILE das_native_stderr = { DSYS_STDERR, 0, 1 };
+#else
 static FILE das_native_files[DAS_NATIVE_FILE_SLOTS];
 static FILE das_native_stderr = { DSYS_STDERR, 0, 1 };
+#endif
 #define stderr (&das_native_stderr)
 
+#if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 1 || DAS_NATIVE_STAGE == 3 || DAS_NATIVE_STAGE == 4 || DAS_NATIVE_STAGE == 5
 static int das_native_is_space(int c)
 {
     return c == ' ' || c == '\t' || c == '\n' || c == '\r' ||
@@ -78,13 +111,16 @@ static int das_native_is_alnum(int c)
 {
     return das_native_is_alpha(c) || das_native_is_digit(c);
 }
+#endif /* native stage */
 
 #define isspace(c) das_native_is_space((int)(c))
 #define isalpha(c) das_native_is_alpha((int)(c))
 #define isalnum(c) das_native_is_alnum((int)(c))
 #define isdigit(c) das_native_is_digit((int)(c))
 
-static size_t strlen(const char *s)
+#if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 0
+#if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 0
+DAS_RESIDENT_FN size_t strlen(const char *s)
 {
     size_t n;
 
@@ -93,8 +129,14 @@ static size_t strlen(const char *s)
         n++;
     return n;
 }
+#endif /* native stage */
+#else
+extern size_t strlen(const char *s);
+#endif /* resident shared routine */
 
-static int strcmp(const char *a, const char *b)
+#if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 0
+#if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 0
+DAS_RESIDENT_FN int strcmp(const char *a, const char *b)
 {
     while (*a != 0 && *a == *b) {
         a++;
@@ -102,17 +144,29 @@ static int strcmp(const char *a, const char *b)
     }
     return (unsigned char)*a - (unsigned char)*b;
 }
+#endif /* native stage */
+#else
+extern int strcmp(const char *a, const char *b);
+#endif /* resident shared routine */
 
-static void das_native_memset(unsigned char *dst, int ch, size_t n)
+#if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 0
+#if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 0
+DAS_RESIDENT_FN void das_native_memset(unsigned char *dst, int ch, size_t n)
 {
     while (n != 0U) {
         *dst++ = (unsigned char)ch;
         n--;
     }
 }
+#endif /* native stage */
+#else
+extern void das_native_memset(unsigned char *dst, int ch, size_t n);
+#endif /* resident shared routine */
 #define memset(d,c,n) das_native_memset((unsigned char *)(d), (c), (n))
 
-static void das_native_memcpy(unsigned char *dst, const unsigned char *src,
+#if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 0
+#if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 0
+DAS_RESIDENT_FN void das_native_memcpy(unsigned char *dst, const unsigned char *src,
                               size_t n)
 {
     while (n != 0U) {
@@ -120,9 +174,15 @@ static void das_native_memcpy(unsigned char *dst, const unsigned char *src,
         n--;
     }
 }
+#endif /* native stage */
+#else
+extern void das_native_memcpy(unsigned char *dst, const unsigned char *src,
+                              size_t n);
+#endif /* resident shared routine */
 #define memcpy(d,s,n) \
     das_native_memcpy((unsigned char *)(d), (const unsigned char *)(s), (n))
 
+#if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 1 || DAS_NATIVE_STAGE == 3 || DAS_NATIVE_STAGE == 4 || DAS_NATIVE_STAGE == 5
 static void das_native_memmove(unsigned char *dst, const unsigned char *src,
                                size_t n)
 {
@@ -140,10 +200,13 @@ static void das_native_memmove(unsigned char *dst, const unsigned char *src,
         }
     }
 }
+#endif /* native stage */
 #define memmove(d,s,n) \
     das_native_memmove((unsigned char *)(d), (const unsigned char *)(s), (n))
 
-static char *strchr(const char *s, int ch)
+#if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 0
+#if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 0
+DAS_RESIDENT_FN char *strchr(const char *s, int ch)
 {
     while (*s != 0) {
         if ((unsigned char)*s == (unsigned char)ch)
@@ -152,8 +215,14 @@ static char *strchr(const char *s, int ch)
     }
     return ch == 0 ? (char *)s : NULL;
 }
+#endif /* native stage */
+#else
+extern char *strchr(const char *s, int ch);
+#endif /* resident shared routine */
 
-static char *strrchr(const char *s, int ch)
+#if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 0
+#if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 0
+DAS_RESIDENT_FN char *strrchr(const char *s, int ch)
 {
     const char *last;
 
@@ -164,7 +233,12 @@ static char *strrchr(const char *s, int ch)
     } while (*s++ != 0);
     return (char *)last;
 }
+#endif /* native stage */
+#else
+extern char *strrchr(const char *s, int ch);
+#endif /* resident shared routine */
 
+#if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 3 || DAS_NATIVE_STAGE == 4
 static char *strstr(const char *hay, const char *needle)
 {
     const char *h;
@@ -185,7 +259,9 @@ static char *strstr(const char *hay, const char *needle)
     }
     return NULL;
 }
+#endif /* native stage */
 
+#if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 1 || DAS_NATIVE_STAGE == 3 || DAS_NATIVE_STAGE == 4 || DAS_NATIVE_STAGE == 5
 static unsigned long das_native_strtoul(const char *s, char **endp, int base)
 {
     unsigned long v;
@@ -210,10 +286,13 @@ static unsigned long das_native_strtoul(const char *s, char **endp, int base)
         *endp = (char *)s;
     return v;
 }
+#endif /* native stage */
 
 #define strtoul(s,e,b) das_native_strtoul((s),(e),(b))
 
-static int das_native_pack_path(const char *src, kword_t *dst)
+#if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 0
+#if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 0
+DAS_RESIDENT_FN int das_native_pack_path(const char *src, kword_t *dst)
 {
     unsigned int count;
     unsigned int slot;
@@ -241,8 +320,14 @@ static int das_native_pack_path(const char *src, kword_t *dst)
     dst[0] = (kword_t)count;
     return 0;
 }
+#endif /* native stage */
+#else
+extern int das_native_pack_path(const char *src, kword_t *dst);
+#endif /* resident shared routine */
 
-static FILE *das_native_alloc_file(int fd)
+#if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 0
+#if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 0
+DAS_RESIDENT_FN FILE *das_native_alloc_file(int fd)
 {
     unsigned int i;
 
@@ -256,8 +341,14 @@ static FILE *das_native_alloc_file(int fd)
     }
     return NULL;
 }
+#endif /* native stage */
+#else
+extern FILE *das_native_alloc_file(int fd);
+#endif /* resident shared routine */
 
-static FILE *fopen(const char *path, const char *mode)
+#if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 0
+#if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 0
+DAS_RESIDENT_FN FILE *fopen(const char *path, const char *mode)
 {
     kword_t packed[DAS_NATIVE_PATH_WORDS];
     int flags;
@@ -283,8 +374,14 @@ static FILE *fopen(const char *path, const char *mode)
     }
     return f;
 }
+#endif /* native stage */
+#else
+extern FILE *fopen(const char *path, const char *mode);
+#endif /* resident shared routine */
 
-static int fclose(FILE *f)
+#if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 0
+#if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 0
+DAS_RESIDENT_FN int fclose(FILE *f)
 {
     int rc;
 
@@ -298,8 +395,14 @@ static int fclose(FILE *f)
     }
     return 0;
 }
+#endif /* native stage */
+#else
+extern int fclose(FILE *f);
+#endif /* resident shared routine */
 
-static int fseek(FILE *f, long off, int whence)
+#if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 0
+#if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 0
+DAS_RESIDENT_FN int fseek(FILE *f, long off, int whence)
 {
     kword_t rc;
 
@@ -310,10 +413,16 @@ static int fseek(FILE *f, long off, int whence)
     }
     return 0;
 }
+#endif /* native stage */
+#else
+extern int fseek(FILE *f, long off, int whence);
+#endif /* resident shared routine */
 
 #define fflush(f) (0)
 
-static int remove(const char *path)
+#if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 0
+#if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 0
+DAS_RESIDENT_FN int remove(const char *path)
 {
     kword_t packed[DAS_NATIVE_PATH_WORDS];
 
@@ -321,6 +430,10 @@ static int remove(const char *path)
         return -1;
     return dsys_unlink(packed) < 0 ? -1 : 0;
 }
+#endif /* native stage */
+#else
+extern int remove(const char *path);
+#endif /* resident shared routine */
 
 #define fprintf(file_, code_, ...) \
     das_native_diag((unsigned int)(code_))

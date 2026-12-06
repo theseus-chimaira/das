@@ -77,6 +77,92 @@ native-driver: ${NATIVE_BUILD_DIR}/das.dxr
 
 native-phases: ${NATIVE_BUILD_DIR}/das1.dxr ${NATIVE_BUILD_DIR}/das2.dxr
 
+# Non-installable monolithic reference for the overlay migration.  Its
+# linked size exceeds the PDP-6 DAS memory gate; do not make it the
+# default native target or stage it into a DAIMOS guest.
+.PHONY: native-single-reference-v1
+native-single-reference-v1: manual-check ${NATIVE_BUILD_DIR}/das-single-reference-v1.dxr
+
+${NATIVE_BUILD_DIR}/das-single-reference-v1.s: das_native.c das.c das_native_runtime.h ${PDP10_KCC}
+	mkdir -p ${NATIVE_BUILD_DIR}
+	${PDP10_KCC} ${NATIVE_KCCFLAGS} ${NATIVE_CPPFLAGS} -S $< -o $@
+
+${NATIVE_BUILD_DIR}/das-single-reference-v1.dobj: ${NATIVE_BUILD_DIR}/das-single-reference-v1.s das
+	${NATIVE_DAS} -F -C -L ${NATIVE_BUILD_DIR}/das-single-reference-v1.labels -O $@ $<
+
+${NATIVE_BUILD_DIR}/das-single-reference-v1.dxr: ${NATIVE_BUILD_DIR}/das-single-reference-v1.dobj ${NATIVE_COMMON_OBJS}
+	${PDP10_DLINK} --daimos-uuo-relax -b 020 -o $@ \
+		-M ${NATIVE_BUILD_DIR}/das-single-reference-v1.map ${NATIVE_COMMON_OBJS} $<
+
+# Standalone resident overlay loader. The current native DAS executable
+# does not yet link it; keep this object available for staged integration.
+.PHONY: native-overlay-loader-v1
+native-overlay-loader-v1: ${NATIVE_BUILD_DIR}/das-overlay-loader-v1.dobj
+
+${NATIVE_BUILD_DIR}/das-overlay-loader-v1.s: das_overlay_v1.c das_overlay_v1.h ${PDP10_KCC}
+	mkdir -p ${NATIVE_BUILD_DIR}
+	${PDP10_KCC} ${NATIVE_KCCFLAGS} ${NATIVE_CPPFLAGS} -S $< -o $@
+
+${NATIVE_BUILD_DIR}/das-overlay-loader-v1.dobj: ${NATIVE_BUILD_DIR}/das-overlay-loader-v1.s das
+	${NATIVE_DAS} -F -C -O $@ $<
+
+# Independently linked DAS stages. The experimental bundle has a static 16K gate;
+# actual DAS physical high-water is still a separate acceptance gate.
+NATIVE_OVERLAY_WINDOW ?= 10512
+NATIVE_OVERLAY_DIR ?= ${NATIVE_BUILD_DIR}/overlay-v4-${NATIVE_OVERLAY_WINDOW}
+NATIVE_OVERLAY_NAMES = layout prepare emit finish cold setup
+NATIVE_OVERLAY_OBJS = $(addprefix ${NATIVE_OVERLAY_DIR}/,$(addsuffix -v1.dobj,${NATIVE_OVERLAY_NAMES}))
+NATIVE_OVERLAY_INPUTS = das_native_stage_v1.c das.c das_native_runtime.h das_overlay_v1.h ${PDP10_KCC}
+.PHONY: native-overlay-objects-v4 native-overlay-bundle-v4
+native-overlay-objects-v4: ${NATIVE_OVERLAY_DIR}/resident-pre-v1.dxr ${NATIVE_OVERLAY_OBJS}
+
+${NATIVE_OVERLAY_DIR}/resident-v1.s: ${NATIVE_OVERLAY_INPUTS}
+	mkdir -p ${NATIVE_OVERLAY_DIR}
+	${PDP10_KCC} ${NATIVE_KCCFLAGS} ${NATIVE_CPPFLAGS} -DDAS_NATIVE_STAGE=0 -DDAS_NATIVE_WINDOW_WORDS=${NATIVE_OVERLAY_WINDOW} -S $< -o $@
+
+${NATIVE_OVERLAY_DIR}/layout-v1.s: private STAGE_ID=1
+${NATIVE_OVERLAY_DIR}/prepare-v1.s: private STAGE_ID=2
+${NATIVE_OVERLAY_DIR}/emit-v1.s: private STAGE_ID=3
+${NATIVE_OVERLAY_DIR}/finish-v1.s: private STAGE_ID=4
+${NATIVE_OVERLAY_DIR}/cold-v1.s: private STAGE_ID=5
+${NATIVE_OVERLAY_DIR}/setup-v1.s: private STAGE_ID=6
+$(addprefix ${NATIVE_OVERLAY_DIR}/,$(addsuffix -v1.s,${NATIVE_OVERLAY_NAMES})): ${NATIVE_OVERLAY_DIR}/%-v1.s: ${NATIVE_OVERLAY_INPUTS}
+	mkdir -p ${NATIVE_OVERLAY_DIR}
+	${PDP10_KCC} ${NATIVE_KCCFLAGS} ${NATIVE_CPPFLAGS} -DDAS_NATIVE_STAGE=${STAGE_ID} -S $< -o $@
+	printf '\n\t.entry das_%s_entry_v1\n' '$*' >> $@
+
+${NATIVE_OVERLAY_DIR}/%-v1.dobj: ${NATIVE_OVERLAY_DIR}/%-v1.s das
+	${NATIVE_DAS} -F -C -L ${NATIVE_OVERLAY_DIR}/$*-v1.labels -O $@ $<
+
+${NATIVE_OVERLAY_DIR}/placeholder-v1.s: das_overlay_pack_v1.py
+	mkdir -p ${NATIVE_OVERLAY_DIR}
+	python3 $< --placeholder $@ --count 6
+
+${NATIVE_OVERLAY_DIR}/resident-pre-v1.dxr: ${NATIVE_OVERLAY_DIR}/resident-v1.dobj ${NATIVE_BUILD_DIR}/das-overlay-loader-v1.dobj ${NATIVE_OVERLAY_DIR}/placeholder-v1.dobj ${NATIVE_COMMON_OBJS}
+	${PDP10_DLINK} --daimos-uuo-relax -b 020 -o $@ -M ${NATIVE_OVERLAY_DIR}/resident-pre-v1.map \
+		${NATIVE_COMMON_OBJS} $< ${NATIVE_BUILD_DIR}/das-overlay-loader-v1.dobj ${NATIVE_OVERLAY_DIR}/placeholder-v1.dobj
+
+# Every attempt gets a unique directory. A failed gate leaves no published
+# executable/bundle pair. No production installation is performed.
+native-overlay-bundle-v4: native-overlay-objects-v4
+	@set -eu; work=$$(mktemp -d '${NATIVE_OVERLAY_DIR}/bundle-v4.XXXXXX'); \
+	ok=0; trap 'if [ "$$ok" = 0 ]; then rm -rf "$$work"; fi' 0; \
+	trap 'exit 1' 1 2 3 15; \
+	python3 das_overlay_pack_v1.py --max-user-words 15360 --capacity ${NATIVE_OVERLAY_WINDOW} \
+	    --resident-map ${NATIVE_OVERLAY_DIR}/resident-pre-v1.map \
+	    --resident-image ${NATIVE_OVERLAY_DIR}/resident-pre-v1.dxr \
+	    --dlink ${PDP10_DLINK} --out "$$work/overlays" ${NATIVE_OVERLAY_OBJS}; \
+	${NATIVE_DAS} -F -C -O "$$work/manifest-v4.dobj" "$$work/overlays/manifest-v1.s"; \
+	${PDP10_DLINK} --daimos-uuo-relax -b 020 -o "$$work/das-overlay-v4.dxr" \
+	    -M "$$work/das-overlay-v4.map" ${NATIVE_COMMON_OBJS} \
+	    ${NATIVE_OVERLAY_DIR}/resident-v1.dobj ${NATIVE_BUILD_DIR}/das-overlay-loader-v1.dobj \
+	    "$$work/manifest-v4.dobj"; \
+	python3 das_overlay_pack_v1.py --max-user-words 15360 --verify-bundle "$$work/overlays/DOVL01" \
+	    --resident-map ${NATIVE_OVERLAY_DIR}/resident-pre-v1.map \
+	    --resident-image ${NATIVE_OVERLAY_DIR}/resident-pre-v1.dxr \
+	    --final-map "$$work/das-overlay-v4.map" --final-image "$$work/das-overlay-v4.dxr"; \
+	ok=1; printf 'DAS overlay reference: %s\n' "$$work"
+
 ${NATIVE_BUILD_DIR}/das-driver-v1.s: das_native_driver.c ${PDP10_KCC}
 	mkdir -p ${NATIVE_BUILD_DIR}
 	${PDP10_KCC} ${NATIVE_KCCFLAGS} ${NATIVE_CPPFLAGS} -S $< -o $@
@@ -161,6 +247,10 @@ help:
 	@echo "  make manual-check validate the authoritative SIXMD manual"
 	@echo "  make native-driver build the public native DAS phase driver"
 	@echo "  make native-phases build private native DAS1/DAS2 images"
+	@echo "  make native-single-reference-v1  build oversized, non-installable overlay reference"
+	@echo "  make native-overlay-loader-v1    build the standalone resident loader object"
+	@echo "  make native-overlay-objects-v4   build non-installable DAS stage objects"
+	@echo "  make native-overlay-bundle-v4    build and verify experimental DAS/DOVL01"
 	@echo "  make uninstall  remove installed host tools"
 	@echo "  make clean      remove generated files"
 	@echo ""

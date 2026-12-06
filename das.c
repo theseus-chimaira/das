@@ -14,6 +14,22 @@
 /* das - DAIMOS DXR V1 assembler, first cut. */
 #ifdef DAS_NATIVE
 #ifndef DAS_NATIVE_CORE_ONLY
+/* Experimental native stage build. Stage 0 is resident; 1=layout,
+ * 2=output preparation, 3=encoding, 4=finalization, 5=cold leaf, 6=setup. Stage guards
+ * deliberately select the transitive source dependencies: KCC does
+ * not discard all unreachable static functions. All seven modules
+ * use identical persistent context and FILE layouts. With no stage
+ * selected, retain the ordinary host/legacy native/direct builds. */
+#if defined(DAS_NATIVE_STAGE) && DAS_NATIVE_STAGE != 0
+#define DAS_STAGE_VAR extern
+#define DAS_STAGE_ZERO
+#elif defined(DAS_NATIVE_STAGE)
+#define DAS_STAGE_VAR
+#define DAS_STAGE_ZERO = 0
+#else
+#define DAS_STAGE_VAR static
+#define DAS_STAGE_ZERO = 0
+#endif
 #include "das_native_runtime.h"
 #include <pdp10-sixbit.h>
 #endif
@@ -24,7 +40,12 @@
 #include <string.h>
 #include <unistd.h>
 #include <sys/types.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
+#endif
+
+#ifndef DAS_RESIDENT_FN
+#define DAS_RESIDENT_FN static
 #endif
 
 #define DAS_CAT_I(a,b) a##b
@@ -49,6 +70,11 @@ typedef unsigned long long das_word_t;
 #define DAS_SEC_DATA 2
 #define DAS_SEC_BSS 3
 #define DAS_SEC_REL 4
+/* Private symbol section: an imported symbol plus a 36-bit addend. */
+#define DAS_SEC_EXT 5
+/* Private, never serialized as a DOBJ relocation or definition. */
+#define DAS_SEC_FWD 6
+#define DAS_SEC_DEFER 7
 #define DAS_SYM_SEC_MASK 07
 #define DAS_SYM_KIND_EQU 010
 #define DAS_SYM_KIND_SET 020
@@ -66,10 +92,14 @@ typedef unsigned long long das_word_t;
 #define DAS_OBJ_RELOC_LOCAL_ADDR30 5
 #define DAS_OBJ_RELOC_SYMBOL_ADDR30 6
 #define DAS_OBJ_RELOC_WORD36 7
+#define DAS_EXPR_RELOC_FWD 8
 #define DAS_ADDR30_MASK DAS_W(07777777777)
 #define DAS_MAGIC_DXR ((((das_word_t)044) << 12) | (((das_word_t)070) << 6) | DAS_W(062))
 #define DAS_WORD(lh,rh) ((((das_word_t)((lh) & DAS_HALF_MASK)) << 18) | ((das_word_t)((rh) & DAS_HALF_MASK)))
 #define DAS_MASK18(x) ((unsigned int)(x) & DAS_HALF_MASK)
+/* DOBJ halfword addends: unsigned 18-bit or signed negative 18-bit. */
+#define DAS_ADDEND18_OK(x) ((x) <= DAS_W(0777777) || \
+    (x) >= DAS_W(0777777400000))
 #define DAS_CH(c) ((das_word_t)(((c) >= 'a' && (c) <= 'z') ? ((c) - 'a' + 1) : ((c) - 'A' + 1)))
 #define DAS_OP2(a,b) ((((DAS_CH(a)) & 077UL) << 6) | ((DAS_CH(b)) & 077UL))
 #define DAS_OP3(a,b,c) ((((DAS_CH(a)) & 077UL) << 12) | (((DAS_CH(b)) & 077UL) << 6) | ((DAS_CH(c)) & 077UL))
@@ -103,17 +133,108 @@ struct das_char_reader {
 
 #define DAS_CSTATE_COMMENT 01U
 
+/* These small lexical primitives also belong to the input-only native
+ * build. They use ASCII directly, with no dependency on libc tables. */
+#define DAS_TEXT_SPACE(ch) ((ch) == ' ' || ((ch) >= '\t' && (ch) <= '\r'))
+
+#if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 1 || DAS_NATIVE_STAGE == 3 || DAS_NATIVE_STAGE == 4 || DAS_NATIVE_STAGE == 5
+static char *text_delimiter_end(char *p)
+{
+    char *q;
+    int delim;
+
+    delim = (unsigned char)*p;
+    if (!delim)
+        return 0;
+    for (q = p + 1; *q; q++) {
+        if (*q == delim)
+            return q;
+        if ((delim == '"' || delim == '\'') && *q == '\\' && q[1])
+            q++;
+    }
+    return 0;
+}
+#endif /* native stage */
+
+/* Read an exact alphabetic operator and its operand in one pass.
+ * Use the existing six-bit mnemonic packing (up to six letters). */
+#if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 1 || DAS_NATIVE_STAGE == 3 || DAS_NATIVE_STAGE == 4 || DAS_NATIVE_STAGE == 5
+static das_word_t text_head_key(char **pp)
+{
+    char *p;
+    das_word_t key;
+    unsigned int ch, n;
+
+    p = *pp;
+    if (*p == '.')
+        p++;
+    key = DAS_W(0);
+    for (n = 0U; n < 6U; n++) {
+        ch = (unsigned char)*p | 040U;
+        if (ch < 'a' || ch > 'z')
+            break;
+        key = (key << 6) | (ch - 'a' + 1U);
+        p++;
+    }
+    if (!DAS_TEXT_SPACE(*p))
+        return DAS_W(0);
+    while (DAS_TEXT_SPACE(*p))
+        p++;
+    *pp = p;
+    return key;
+}
+#endif /* native stage */
+
+#if !defined(DAS_NATIVE_PHASE2_ONLY)
+/* At a statement/literal head a data delimiter takes precedence over
+ * comment syntax. Conventional quote escapes stay in the reader. */
+#if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 1 || DAS_NATIVE_STAGE == 5
+static char *raw_text_span(char *p, int field)
+{
+    char *end;
+    das_word_t key;
+
+    key = text_head_key(&p);
+    if (key == DAS_OP4('W','O','R','D') ||
+        key == DAS_OP3('E','X','P') ||
+        key == DAS_OP4('L','O','N','G'))
+        key = text_head_key(&p);
+    if (key != DAS_OP6('S','I','X','B','I','T') &&
+        key != DAS_OP5('A','S','C','I','I') &&
+        key != DAS_OP5('A','S','C','I','Z'))
+        return 0;
+    if (!*p || *p == '\'' || *p == '"' || *p == '\\')
+        return 0;
+    if (field && (key != DAS_OP6('S','I','X','B','I','T') || *p != '/'))
+        return 0;
+    end = text_delimiter_end(p);
+    if (end)
+        return end + 1;
+    while (*p)
+        p++;
+    return p;
+}
+#endif /* native stage */
+#endif
+
 #if !defined(DAS_NATIVE_PHASE2_ONLY)
 /* Strip GAS C-style comments in-place.  Only the multi-line comment bit is
  * retained between lines; quote/escape state is line-local by definition.
  */
-static void das_strip_c_comments(char *line, unsigned int *state)
+#if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 1 || DAS_NATIVE_STAGE == 5
+static void das_strip_c_comments(char *line, unsigned int *state,
+                                 int (*word_operator)(const char *))
 {
     char *dst;
-    int quote;
+    int quote, head;
+    unsigned int depth;
+    das_word_t fields[(DAS_MAX_LINE + 31U) / 32U];
 
     dst = line;
     quote = 0;
+    head = 1;
+    depth = 0U;
+    fields[0] = DAS_W(0);
     for (;;) {
         unsigned int ch;
         ch = (unsigned int)(unsigned char)*line++;
@@ -125,6 +246,33 @@ static void das_strip_c_comments(char *line, unsigned int *state)
                 ++line;
             }
             continue;
+        }
+        if (head && !quote && !DAS_TEXT_SPACE(ch) &&
+            !(ch == '/' && *line == '*')) {
+            char *end;
+            das_word_t mask = DAS_W(1) << (depth & 31U);
+
+            if (head == 1) {
+                int raw;
+                if (depth == 0U) {
+                    char *operand = line - 1;
+                    raw = text_head_key(&operand) == DAS_OP4('L','O','N','G');
+                } else
+                    raw = word_operator && !word_operator(line - 1);
+                if (raw)
+                    fields[depth >> 5] |= mask;
+                else
+                    fields[depth >> 5] &= ~mask;
+            }
+            end = (head == 1 || (fields[depth >> 5] & mask)) ?
+                raw_text_span(line - 1, head == 2) : 0;
+            if (end) {
+                line--;
+                while (line < end)
+                    *dst++ = *line++;
+                head = 0;
+                continue;
+            }
         }
         if (quote != 0) {
             /* Negative quote means one character is escaped. Negation
@@ -143,10 +291,31 @@ static void das_strip_c_comments(char *line, unsigned int *state)
         } else if (ch == '\'' || ch == '"') {
             quote = (int)ch;
         }
+        if (!quote) {
+            if (ch == '[') {
+                if (depth + 1U < DAS_MAX_LINE) {
+                    depth++;
+                    if ((depth & 31U) == 0U)
+                        fields[depth >> 5] = DAS_W(0);
+                }
+                head = 1;
+            } else if (ch == ']') {
+                if (depth)
+                    depth--;
+                head = 0;
+            } else if (ch == ':' && depth == 0U)
+                head = 1;
+            else if (ch == ',')
+                head = 2;
+            else if (!DAS_TEXT_SPACE(ch))
+                head = 0;
+        } else
+            head = 0;
         *dst++ = (char)ch;
     }
     *dst = 0;
 }
+#endif /* native stage */
 
 struct das_word_reader {
     int (*get)(void *arg, das_word_t *word);
@@ -175,8 +344,9 @@ struct das_a7reader {
 /* All textual input is normalized to 7-bit ASCII before lexical analysis.
  * On a 9-bit DAIMOS C implementation this clears both high bits of char.
  */
+#if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 1 || DAS_NATIVE_STAGE == 5
 static int das_read_line(struct das_char_reader *r, char *line,
-                         unsigned int cap)
+                         unsigned int cap, int (*word_operator)(const char *))
 {
     unsigned int n;
     unsigned int ch;
@@ -208,11 +378,14 @@ static int das_read_line(struct das_char_reader *r, char *line,
     }
     line[n] = 0;
     if (!long_line)
-        das_strip_c_comments(line, &r->cstate);
+        das_strip_c_comments(line, &r->cstate, word_operator);
     return long_line ? DAS_INPUT_TOOLONG : DAS_INPUT_OK;
 }
+#endif /* native stage */
 
-static int das_s6_get(void *arg, unsigned int *ch)
+#if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 0
+#if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 0
+DAS_RESIDENT_FN int das_s6_get(void *arg, unsigned int *ch)
 {
     struct das_s6reader *r;
     das_word_t header;
@@ -255,7 +428,12 @@ static int das_s6_get(void *arg, unsigned int *ch)
         r->newline = 1;
     return DAS_INPUT_OK;
 }
+#endif /* native stage */
+#else
+extern int das_s6_get(void *arg, unsigned int *ch);
+#endif
 
+#if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 1
 static void das_s6_init(struct das_s6reader *r,
                         int (*getword)(void *, das_word_t *),
                         void *arg)
@@ -267,9 +445,12 @@ static void das_s6_init(struct das_s6reader *r,
     r->slot = 6U;
     r->newline = 0;
 }
+#endif /* native stage */
 
 #ifdef DAS_NATIVE
-static int das_a7_get(void *arg, unsigned int *ch)
+#if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 0
+#if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 0
+DAS_RESIDENT_FN int das_a7_get(void *arg, unsigned int *ch)
 {
     struct das_a7reader *r;
     unsigned int c;
@@ -311,7 +492,12 @@ static int das_a7_get(void *arg, unsigned int *ch)
     *ch = c;
     return DAS_INPUT_OK;
 }
+#endif /* native stage */
+#else
+extern int das_a7_get(void *arg, unsigned int *ch);
+#endif
 
+#if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 1
 static void das_a7_init(struct das_a7reader *r,
                         int (*getword)(void *, das_word_t *),
                         void *arg)
@@ -322,13 +508,21 @@ static void das_a7_init(struct das_a7reader *r,
     r->slot = 5U;
     r->ended = 0;
 }
+#endif /* native stage */
 #endif
+#endif
+
+/* Opcode membership, not encoding, is sufficient during layout.
+ * The stage context ABI is independent of this table choice. */
+#if defined(DAS_NATIVE_PHASE1_ONLY) || \
+    (defined(DAS_NATIVE_STAGE) && (DAS_NATIVE_STAGE == 1 || DAS_NATIVE_STAGE == 5))
+#define DAS_NATIVE_LAYOUT_TABLE 1
 #endif
 
 #define DAS_OP_COUNT 390U
 #define DAS_OP_INFO_PER_WORD 3U
-#if defined(DAS_NATIVE_PHASE1_ONLY)
-#if defined(DAS_NATIVE_PHASE1_ONLY)
+#if defined(DAS_NATIVE_LAYOUT_TABLE)
+#if defined(DAS_NATIVE_LAYOUT_TABLE)
 /* Two 18-bit three-letter opcode keys per resident word. */
 #define DAS_OP3_COUNT 59U
 static const das_word_t das_op_mn_three[(DAS_OP3_COUNT + 1U) / 2U] = {
@@ -1335,8 +1529,8 @@ static const das_word_t das_op_compact[DAS_OP_COMPACT_COUNT] = {
     DAS_W(0006076204433), /* XORB */
     DAS_W(0006076222431), /* XORI */
     DAS_W(0006076232432), /* XORM */
-    DAS_W(0011050240133), /* ADJBP */
-    DAS_W(0011052340105), /* ADJSP */
+    DAS_W(0011050241133), /* ADJBP */
+    DAS_W(0011052341105), /* ADJSP */
     DAS_W(0013420302410), /* ANDCA */
     DAS_W(0013420304440), /* ANDCB */
     DAS_W(0013420332420), /* ANDCM */
@@ -1491,7 +1685,7 @@ static const das_word_t das_op_six[DAS_OP_SIX_COUNT] = {
     DAS_W(0006065754251) /* XMOVEI */
 };
 #endif
-#if !defined(DAS_NATIVE_PHASE1_ONLY)
+#if !defined(DAS_NATIVE_LAYOUT_TABLE)
 static const das_word_t das_op_info_six[] = {
     DAS_W(0002055022412),
     DAS_W(0002215102442),
@@ -1521,8 +1715,11 @@ static const das_word_t das_op_skip_bits[] = {
     DAS_W(140000000600)
 };
 #endif
+#if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 1 || DAS_NATIVE_STAGE == 2 || DAS_NATIVE_STAGE == 3 || DAS_NATIVE_STAGE == 4 || DAS_NATIVE_STAGE == 5
 static das_word_t das_mask36(das_word_t x) { return x & DAS_WORD_MASK; }
-#if defined(DAS_NATIVE_PHASE1_ONLY)
+#endif /* native stage */
+#if defined(DAS_NATIVE_LAYOUT_TABLE)
+#if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 1 || DAS_NATIVE_STAGE == 5
 static int lookup_op_mn(das_word_t m, int *nonbase)
 {
     unsigned int lo;
@@ -1554,30 +1751,9 @@ static int lookup_op_mn(das_word_t m, int *nonbase)
     }
     return -1;
 }
+#endif /* native stage */
 #else
-/* Convert the exactly matched mnemonic alphabet to five bits per
- * letter.  Leading punctuation/digits are still ignored as before. */
-static das_word_t mnemonic_key5(const char *s)
-{
-    das_word_t w;
-    unsigned int n;
-
-    w = DAS_W(0);
-    n = 0U;
-    while (*s != 0 && n < 6U) {
-        unsigned int ch;
-
-        ch = (unsigned int)(unsigned char)*s++;
-        if (ch >= 'a' && ch <= 'z')
-            ch -= 'a' - 'A';
-        if (ch >= 'A' && ch <= 'Z') {
-            w = (w << 5U) | (das_word_t)(ch - 'A' + 1U);
-            n++;
-        }
-    }
-    return w;
-}
-
+#if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 3 || DAS_NATIVE_STAGE == 4
 static int lookup_op_key5(das_word_t m, int *nonbase)
 {
     unsigned int lo;
@@ -1622,6 +1798,7 @@ static int lookup_op_key5(das_word_t m, int *nonbase)
         *nonbase = 0;
     return -1;
 }
+#endif /* native stage */
 #ifndef DAS_NATIVE
 /* Host-side optimizer and macro validation still pass six-bit packed
  * mnemonic values to lookup_op_mn().  Preserve that interface and
@@ -1644,8 +1821,12 @@ static int lookup_op_mn(das_word_t m, int *nonbase)
 #endif
 #endif
 #if !defined(DAS_NATIVE_PHASE1_ONLY)
+#if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 3 || DAS_NATIVE_STAGE == 4
 static das_word_t das_enc_mem(unsigned int op, unsigned int ac, int ind, int xr, unsigned int y) { return das_mask36(((das_word_t)op << 27) | ((das_word_t)(ac & 017) << 23) | ((das_word_t)(ind & 1) << 22) | ((das_word_t)(xr & 017) << 18) | (y & DAS_HALF_MASK)); }
+#endif /* native stage */
+#if !defined(DAS_NATIVE_STAGE)
 static void das_bitmap_set(das_word_t *map, unsigned int off) { map[off / 36U] |= (DAS_W(1) << (35U - (off % 36U))); }
+#endif /* native stage */
 #if DAS_ENABLE_OPTIMIZER
 static void das_bitmap_clear(das_word_t *map, unsigned int off) { map[off / 36U] &= ~(DAS_W(1) << (35U - (off % 36U))); }
 static int das_bitmap_get(das_word_t *map, unsigned int off) { return (map[off / 36U] & (DAS_W(1) << (35U - (off % 36U)))) != 0; }
@@ -1803,9 +1984,13 @@ struct das_wordfile {
     FILE *file;
     unsigned int words;
 #ifdef DAS_NATIVE
-    /* Native scratch names share one immutable output-file prefix.
+    /* Native scratch names share one immutable private prefix.
      * Retain only the suffix, not a full path for every open file. */
+#ifdef DAS_NATIVE_STAGE
+    unsigned int suffix;
+#else
     const char *suffix;
+#endif
 #endif
 };
 struct das_sym_cache {
@@ -1876,7 +2061,7 @@ struct das_parsed_line {
     char *rest;
     char key[DAS_MAX_NAME + 1];
     enum das_token token;
-#if !defined(DAS_NATIVE_PHASE1_ONLY) || DAS_ENABLE_OPTIMIZER
+#if DAS_ENABLE_OPTIMIZER
     das_word_t mnemonic;
     unsigned int operand_ac;
     unsigned int operand_reg;
@@ -1916,13 +2101,6 @@ struct das_obj_reloc {
     unsigned int symbol;
     das_word_t addend;
 };
-struct das_set_reloc {
-    int valid;
-    int reloc_kind;
-    int target_sec;
-    unsigned int symbol;
-    das_word_t addend;
-};
 #endif
 struct asmctx {
 #ifdef DAS_NATIVE
@@ -1933,7 +2111,7 @@ struct asmctx {
     struct das_lit_store lit_store;
     struct das_wordfile rept_spill;
     struct das_wordfile ir_spill;
-#if defined(DAS_NATIVE) && defined(DAS_NATIVE_PHASE2_ONLY)
+#if defined(DAS_NATIVE) && !defined(DAS_NATIVE_PHASE1_ONLY)
     struct das_wordfile relmap_spill;
 #endif
 #ifdef DAS_NATIVE
@@ -1990,10 +2168,12 @@ struct asmctx {
 #endif
     unsigned int obj_global_count;
     unsigned int obj_entry_symbol;
+    int eval_section; /* Section of the undisplaced expression dot. */
     int eval_reloc_kind;
     int eval_target_sec;
     unsigned int eval_symbol;
     das_word_t eval_addend;
+    int eval_packed_rh;
     int eval_lh_reloc_kind;
     int eval_lh_target_sec;
     unsigned int eval_lh_symbol;
@@ -2004,11 +2184,14 @@ struct asmctx {
     struct das_obj_reloc *obj_relocs;
     unsigned int obj_reloc_count;
     unsigned int obj_reloc_cap;
-    struct das_set_reloc *set_relocs;
-    unsigned int set_reloc_cap;
 #endif
     int eval_silent;
+    int pass1_active;
+    unsigned int forward_records;
     unsigned int set_serial;
+#ifdef DAS_NATIVE_STAGE
+    unsigned int layout_set_count;
+#endif
     unsigned int source_serial;
 };
 
@@ -2019,7 +2202,7 @@ struct das_output {
     unsigned int header_words;
     das_word_t *relmap;
     unsigned int relmap_words;
-#if defined(DAS_NATIVE) && defined(DAS_NATIVE_PHASE2_ONLY)
+#if defined(DAS_NATIVE) && !defined(DAS_NATIVE_PHASE1_ONLY)
     struct das_wordfile *relmap_spill;
 #endif
     unsigned int image_words;
@@ -2052,7 +2235,11 @@ static unsigned int sec_base(struct asmctx *c, int sec);
 static int das_optimize;
 #endif
 #if !defined(DAS_PHASE2_PROGRAM) && !defined(DAS_NATIVE_PHASE2_ONLY)
+#ifdef DAS_NATIVE
+DAS_STAGE_VAR int das_object_mode;
+#else
 static int das_object_mode;
+#endif
 #endif
 
 #define DAS_MAX_INCLUDE_DEPTH 8U
@@ -2090,20 +2277,20 @@ static int das_object_mode;
         DAS_TARGET_CHARS_PER_WORD)
 #ifdef DAS_NATIVE
 #if !defined(DAS_NATIVE_PHASE2_ONLY)
-static char das_native_file_paths[DAS_MAX_INCLUDE_DEPTH + 1U]
+DAS_STAGE_VAR char das_native_file_paths[DAS_MAX_INCLUDE_DEPTH + 1U]
     [KPATH_MAX_CHARS + 1U];
-static char das_native_inc[DAS_MAX_LINE];
-static das_word_t das_native_rept_record[1U + DAS_REPT_PACK_WORDS];
+DAS_STAGE_VAR char das_native_inc[DAS_MAX_LINE];
+DAS_STAGE_VAR das_word_t das_native_rept_record[1U + DAS_REPT_PACK_WORDS];
 #endif
-static char das_native_line[DAS_MAX_LINE];
-static char das_native_tmp[DAS_MAX_LINE];
+DAS_STAGE_VAR char das_native_line[DAS_MAX_LINE];
+DAS_STAGE_VAR char das_native_tmp[DAS_MAX_LINE];
 #if !defined(DAS_NATIVE_PHASE1_ONLY)
-static das_word_t das_native_output_buffer[DAS_OUTPUT_BUFFER_WORDS];
+DAS_STAGE_VAR das_word_t das_native_output_buffer[DAS_OUTPUT_BUFFER_WORDS];
 static das_word_t das_native_phase_input[DAS_WORD_INPUT_BUFFER];
 /* DASIR2 line payloads must not share the output queue.  pass2_line() may
  * leave optimized machine words buffered across source lines, so decoding
  * the next source record into that same storage corrupts pending output. */
-static das_word_t das_native_phase_line[DAS_REPT_PACK_WORDS];
+DAS_STAGE_VAR das_word_t das_native_phase_line[DAS_REPT_PACK_WORDS];
 #endif
 static struct asmctx das_native_ctx;
 #endif
@@ -2207,7 +2394,9 @@ not_s6rec:
 }
 
 #endif
-static int host_word_get(void *arg, das_word_t *word)
+#if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 0
+#if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 0
+DAS_RESIDENT_FN int host_word_get(void *arg, das_word_t *word)
 {
     struct host_word_input *in;
 
@@ -2258,18 +2447,36 @@ static int host_word_get(void *arg, das_word_t *word)
     *word = in->buffer[in->pos++];
     return DAS_INPUT_OK;
 }
+#endif /* native stage */
+#else
+extern int host_word_get(void *arg, das_word_t *word);
+#endif
 
 #ifdef DAS_NATIVE
-static void das_native_die(unsigned int code)
+#if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 0
+#if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 0
+#ifdef DAS_NATIVE_STAGE
+static void store_close(struct asmctx *c);
+#endif
+DAS_RESIDENT_FN void das_native_die(unsigned int code)
 {
     (void)fprintf(stderr, code);
+#ifdef DAS_NATIVE_STAGE
+    store_close(&das_native_ctx);
+#endif
     exit(1);
 }
+#endif /* native stage */
+#else
+extern void das_native_die(unsigned int code);
+#endif /* resident shared routine */
 #define die(msg) das_native_die((unsigned int)(__LINE__ & 077777U))
 #else
 static void die(const char *msg) { fprintf(stderr, "das: %s\n", msg); exit(1); }
 #endif
-static unsigned int das_work_words(unsigned int relmap_words)
+#if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 0
+#if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 0
+DAS_RESIDENT_FN unsigned int das_work_words(unsigned int relmap_words)
 {
     das_word_t words;
 
@@ -2279,7 +2486,13 @@ static unsigned int das_work_words(unsigned int relmap_words)
         die(DAS_DIAG("work memory exceeded", "64 kword work-memory budget exceeded"));
     return (unsigned int)words;
 }
-static void das_note_work(struct asmctx *c, unsigned int relmap_words)
+#endif /* native stage */
+#else
+extern unsigned int das_work_words(unsigned int relmap_words);
+#endif /* resident shared routine */
+#if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 0
+#if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 0
+DAS_RESIDENT_FN void das_note_work(struct asmctx *c, unsigned int relmap_words)
 {
     unsigned int words;
 
@@ -2287,14 +2500,26 @@ static void das_note_work(struct asmctx *c, unsigned int relmap_words)
     if (words > c->peak_work_words)
         c->peak_work_words = words;
 }
-static void strcopy(char *d, const char *s, size_t n) { if (!n) return; while (n > 1 && *s) { *d++ = *s++; n--; } *d = 0; }
+#endif /* native stage */
+#else
+extern void das_note_work(struct asmctx *c, unsigned int relmap_words);
+#endif /* resident shared routine */
+#if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 0
+#if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 0
+DAS_RESIDENT_FN void strcopy(char *d, const char *s, size_t n) { if (!n) return; while (n > 1 && *s) { *d++ = *s++; n--; } *d = 0; }
+#endif /* native stage */
+#else
+extern void strcopy(char *d, const char *s, size_t n);
+#endif /* resident shared routine */
 /* Keep standard output suffixes in separate private-name families.
  * DOBJ uses .Oxx, DXR uses .Dxx; neither family increases the basename
  * length. Arbitrary output suffixes retain the historical append rule.
  * The phase transport and every spill file must use the same rule.
  */
 #if defined(DAS_NATIVE) || !defined(DAS_PHASE2_PROGRAM)
-static int private_path_make_v1(const char *base, char *path, size_t cap,
+#if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 0
+#if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 0
+DAS_RESIDENT_FN int private_path_make_v1(const char *base, char *path, size_t cap,
                                 const char *suffix)
 {
     size_t n = strlen(base);
@@ -2315,7 +2540,13 @@ static int private_path_make_v1(const char *base, char *path, size_t cap,
         path[n + 1U] = 'O';
     return 0;
 }
+#endif /* native stage */
+#else
+extern int private_path_make_v1(const char *base, char *path, size_t cap,
+                                const char *suffix);
+#endif /* resident shared routine */
 #endif
+#if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 1 || DAS_NATIVE_STAGE == 3 || DAS_NATIVE_STAGE == 4 || DAS_NATIVE_STAGE == 5
 static size_t char_distance(const char *first, const char *last)
 {
     size_t n;
@@ -2329,10 +2560,12 @@ static size_t char_distance(const char *first, const char *last)
 }
 static char *skipws(char *p) { while (*p && isspace((unsigned char)*p)) p++; return p; }
 static void rtrim(char *p) { size_t n = strlen(p); while (n && isspace((unsigned char)p[n - 1])) p[--n] = 0; }
+#endif /* native stage */
 #ifdef DAS_NATIVE
 /* Native ASCII7 accepts mixed-case assembly mnemonics, directives and
  * keywords.  Fold only while comparing tokens: never modify source
  * labels or quoted character data. */
+#if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 1 || DAS_NATIVE_STAGE == 3 || DAS_NATIVE_STAGE == 4 || DAS_NATIVE_STAGE == 5
 static int das_ascii_upper(int c)
 {
     return c >= 'a' && c <= 'z' ? c - 'a' + 'A' : c;
@@ -2357,6 +2590,7 @@ static int pref_i(const char *a, const char *b, size_t n)
             return 0;
     return 1;
 }
+#endif /* native stage */
 #else
 static int streqi(const char *a, const char *b) { while (*a && *b) { if (tolower((unsigned char)*a) != tolower((unsigned char)*b)) return 0; a++; b++; } return *a == 0 && *b == 0; }
 static int pref_i(const char *a, const char *b, size_t n) { size_t i; for (i = 0; i < n; i++) if (tolower((unsigned char)a[i]) != tolower((unsigned char)b[i])) return 0; return 1; }
@@ -2371,6 +2605,7 @@ static int pref_i(const char *a, const char *b, size_t n) { size_t i; for (i = 0
 #define DAS_KEY6(a,b,c,d,e,f) (DAS_KEY5(a,b,c,d,e) | DAS_TCH(f))
 #define DAS_TOKEN_ENTRY(key,token) (((key) << 6) | (das_word_t)(token))
 
+#if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 1 || DAS_NATIVE_STAGE == 3 || DAS_NATIVE_STAGE == 4 || DAS_NATIVE_STAGE == 5
 static das_word_t token_key(const char *s)
 {
     das_word_t w;
@@ -2389,6 +2624,11 @@ static das_word_t token_key(const char *s)
         w = (w << 5) | (das_word_t)(ch - 'A' + 1U);
         n++;
     }
+    if (*s && !((w == DAS_KEY6('S','E','C','T','I','O') &&
+                 (*s == 'N' || *s == 'n') && !s[1]) ||
+                (w == DAS_KEY6('W','A','R','N','I','N') &&
+                 (*s == 'G' || *s == 'g') && !s[1])))
+        return DAS_W(0);
     while (n++ < 6U)
         w <<= 5;
     return w;
@@ -2466,7 +2706,8 @@ static enum das_token classify_token(struct asmctx *c, const char *key)
     while (lo < hi) {
         mid = lo + (hi - lo) / 2U;
         entry = table[mid];
-        c->parser_token_probes++;
+        if (c != 0)
+            c->parser_token_probes++;
         if (k < (entry >> 6))
             hi = mid;
         else if (k > (entry >> 6))
@@ -2478,11 +2719,9 @@ static enum das_token classify_token(struct asmctx *c, const char *key)
 }
 static int isname0(int c) { return isalpha((unsigned char)c) || c == '_' || c == '.' || c == '%' || c == '$'; }
 static int isname(int c) { return isalnum((unsigned char)c) || c == '_' || c == '.' || c == '%' || c == '$'; }
+#endif /* native stage */
 #if !defined(DAS_NATIVE_PHASE1_ONLY)
-static das_word_t parse_octal_w(const char *s) { das_word_t v = 0; while (*s >= '0' && *s <= '7') { v = (v << 3) + (das_word_t)(*s - '0'); s++; } return v & DAS_WORD_MASK; }
-static unsigned int parse_octal_u(const char *s) { return (unsigned int)(parse_octal_w(s) & DAS_HALF_MASK); }
-#endif
-#if !defined(DAS_NATIVE_PHASE1_ONLY)
+#if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 3
 static int is_octal_end(int c) { return c == 0 || isspace((unsigned char)c) || c == ',' || c == ')' || c == ']' || c == '+' || c == '-'; }
 static int looks_octal_token(const char *s) { if (*s == '+' || *s == '-') s++; if (!(*s >= '0' && *s <= '7')) return 0; while (*s >= '0' && *s <= '7') s++; return is_octal_end((unsigned char)*s); }
 static int looks_symbolic_data_expr(const struct das_parsed_line *parsed)
@@ -2499,18 +2738,67 @@ static int looks_symbolic_data_expr(const struct das_parsed_line *parsed)
         p++;
     return *p != 0;
 }
+#endif /* native stage */
 #endif
-static das_word_t sixbit_mn(const char *s) { das_word_t w = 0; int n = 0; while (*s && n < 6) { unsigned char ch = (unsigned char)*s++; if (ch >= 'a' && ch <= 'z') ch = (unsigned char)(ch - 'a' + 'A'); if (ch >= 'A' && ch <= 'Z') { w = (w << 6) | (das_word_t)(ch - 'A' + 1); n++; } } return w; }
+/* Exact case-insensitive keys, never silently delete characters.
+ * Ordinary opcode tables use only A-Z.  The alias table additionally
+ * has distinct keys for the final 0 and 1 of JCRY0/JCRY1. */
+#if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 1 || DAS_NATIVE_STAGE == 3 || DAS_NATIVE_STAGE == 4 || DAS_NATIVE_STAGE == 5
+static das_word_t mnemonic_key(const char *s, unsigned int bits)
+{
+    das_word_t w = DAS_W(0);
+    unsigned int n = 0U, ch;
+
+    while (*s) {
+        ch = (unsigned int)(unsigned char)*s++;
+        if (ch >= 'a' && ch <= 'z')
+            ch -= 'a' - 'A';
+        if (++n > 6U)
+            return DAS_W(0);
+        if (ch >= 'A' && ch <= 'Z')
+            ch = ch - 'A' + 1U;
+        else if ((ch == '0' || ch == '1') && !*s)
+            ch = ch - '0' + 27U;
+        else
+            return DAS_W(0);
+        w = (w << bits) | ch;
+    }
+    return w;
+}
+#endif /* native stage */
+#define mnemonic_key5(s) mnemonic_key((s), 5U)
+#define sixbit_mn(s) mnemonic_key((s), 6U)
 #if !defined(DAS_NATIVE_PHASE1_ONLY)
-static das_word_t sixbit_ascii(const char *s) { das_word_t w = 0; int i; for (i = 0; i < 6; i++) { unsigned int c = 0; if (s[i]) { unsigned char ch = (unsigned char)s[i]; if (ch >= 'a' && ch <= 'z') ch = (unsigned char)(ch - 'a' + 'A'); if (ch >= ' ' && ch <= '_') c = ch - ' '; } w = (w << 6) | (c & 077); } return w & DAS_WORD_MASK; }
+#if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 3 || DAS_NATIVE_STAGE == 4
+static das_word_t sixbit_ascii(const char *s)
+{
+    das_word_t w = DAS_W(0);
+    unsigned int i, ch;
+
+    for (i = 0U; i < 6U; i++) {
+        ch = *s ? (unsigned int)(unsigned char)*s++ : ' ';
+        if (ch >= 'a' && ch <= 'z')
+            ch -= 'a' - 'A';
+        w = (w << 6) | (ch >= ' ' && ch <= '_' ? ch - ' ' : 0U);
+    }
+    return w;
+}
+#endif /* native stage */
+
 #endif
+#ifdef DAS_NATIVE
+DAS_STAGE_VAR int das_strict_base DAS_STAGE_ZERO;
+DAS_STAGE_VAR int das_kernel_mode DAS_STAGE_ZERO;
+#else
 static int das_strict_base = 0;
 static int das_kernel_mode = 0;
+#endif
 #ifndef DAS_NATIVE
 static int das_memory_report = 0;
 static const char *das_labels_out = 0;
 #endif
-#if !defined(DAS_NATIVE_PHASE1_ONLY)
+#if !defined(DAS_NATIVE_LAYOUT_TABLE)
+#if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 3 || DAS_NATIVE_STAGE == 4
 static int lookup_extra_op_mn(das_word_t key)
 {
     /* The short names and nine-bit opcodes fit into one word each;
@@ -2565,85 +2853,79 @@ static int lookup_op(const char *s, int *nonbase)
         *nonbase = 1;
     return op;
 }
+#endif /* native stage */
 #endif
-#if !defined(DAS_NATIVE_PHASE1_ONLY)
+/* One 36-bit word per fixed-AC alias: five-bit key (up to six
+ * letters), two-bit opcode group, four-bit AC. Both phases use the
+ * same membership table; phase 1 need not decode the group. */
+#if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 1 || DAS_NATIVE_STAGE == 3 || DAS_NATIVE_STAGE == 4 || DAS_NATIVE_STAGE == 5
 static int lookup_fixed_ac_alias(const char *s, unsigned int *op, unsigned int *ac)
 {
-    struct alias_entry {
-        das_word_t name;
-        unsigned int code;
+    static const das_word_t table[] = {
+        DAS_W(0407625005401), /* PORTAL */
+        DAS_W(0005224720602), /* JRSTF */
+        DAS_W(0605224720605), /* XJRSTF */
+        DAS_W(0000302425606), /* XJEN */
+        DAS_W(0000304016707), /* XPCW */
+        DAS_W(0000002425612), /* JEN */
+        DAS_W(0000004631514), /* SFM */
+        DAS_W(0014124516415), /* XJRST */
+        DAS_W(0000121476621), /* JFOV */
+        DAS_W(0000002476630), /* JOV */
+        DAS_W(0066224615040), /* CLRSCH */
+        DAS_W(0011045212241), /* RDUBR */
+        DAS_W(0001544502442), /* CLRPT */
+        DAS_W(0013625212243), /* WRUBR */
+        DAS_W(0013621212244), /* WREBR */
+        DAS_W(0011041212245), /* RDEBR */
+        DAS_W(0011044700260), /* RDSPB */
+        DAS_W(0011040714261), /* RDCSB */
+        DAS_W(0011044126262), /* RDPUR */
+        DAS_W(0442034721563), /* RDCSTM */
+        DAS_W(0442242264564), /* RDTIME */
+        DAS_W(0011042272465), /* RDINT */
+        DAS_W(0011042114266), /* RDHSB */
+        DAS_W(0000004701567), /* SPM */
+        DAS_W(0013624700270), /* WRSPB */
+        DAS_W(0013620714271), /* WRCSB */
+        DAS_W(0013624126272), /* WRPUR */
+        DAS_W(0571034721573), /* WRCSTM */
+        DAS_W(0571242264574), /* WRTIME */
+        DAS_W(0013622272475), /* WRINT */
+        DAS_W(0013622114276), /* WRHSB */
+        DAS_W(0000144066277), /* LPMR */
+        DAS_W(0000120713126), /* JCRY */
+        DAS_W(0005034547324), /* JCRY0 */
+        DAS_W(0005034547422), /* JCRY1 */
     };
-    static const struct alias_entry table[] = {
-        {DAS_OP6('P','O','R','T','A','L'), (0254U << 4) | 01U},
-        {DAS_OP5('J','R','S','T','F'),     (0254U << 4) | 02U},
-        {DAS_OP6('X','J','R','S','T','F'), (0254U << 4) | 05U},
-        {DAS_OP4('X','J','E','N'),         (0254U << 4) | 06U},
-        {DAS_OP4('X','P','C','W'),         (0254U << 4) | 07U},
-        {DAS_OP3('J','E','N'),             (0254U << 4) | 012U},
-        {DAS_OP3('S','F','M'),             (0254U << 4) | 014U},
-        {DAS_OP5('X','J','R','S','T'),     (0254U << 4) | 015U},
-        {DAS_OP4('J','F','O','V'),         (0255U << 4) | 01U},
-        {DAS_OP3('J','O','V'),             (0255U << 4) | 010U},
-        {DAS_OP6('C','L','R','S','C','H'), (0701U << 4) | 00U},
-        {DAS_OP5('R','D','U','B','R'),     (0701U << 4) | 01U},
-        {DAS_OP5('C','L','R','P','T'),     (0701U << 4) | 02U},
-        {DAS_OP5('W','R','U','B','R'),     (0701U << 4) | 03U},
-        {DAS_OP5('W','R','E','B','R'),     (0701U << 4) | 04U},
-        {DAS_OP5('R','D','E','B','R'),     (0701U << 4) | 05U},
-        {DAS_OP5('R','D','S','P','B'),     (0702U << 4) | 00U},
-        {DAS_OP5('R','D','C','S','B'),     (0702U << 4) | 01U},
-        {DAS_OP5('R','D','P','U','R'),     (0702U << 4) | 02U},
-        {DAS_OP6('R','D','C','S','T','M'), (0702U << 4) | 03U},
-        {DAS_OP6('R','D','T','I','M','E'), (0702U << 4) | 04U},
-        {DAS_OP5('R','D','I','N','T'),     (0702U << 4) | 05U},
-        {DAS_OP5('R','D','H','S','B'),     (0702U << 4) | 06U},
-        {DAS_OP3('S','P','M'),             (0702U << 4) | 07U},
-        {DAS_OP5('W','R','S','P','B'),     (0702U << 4) | 010U},
-        {DAS_OP5('W','R','C','S','B'),     (0702U << 4) | 011U},
-        {DAS_OP5('W','R','P','U','R'),     (0702U << 4) | 012U},
-        {DAS_OP6('W','R','C','S','T','M'), (0702U << 4) | 013U},
-        {DAS_OP6('W','R','T','I','M','E'), (0702U << 4) | 014U},
-        {DAS_OP5('W','R','I','N','T'),     (0702U << 4) | 015U},
-        {DAS_OP5('W','R','H','S','B'),     (0702U << 4) | 016U},
-        {DAS_OP4('L','P','M','R'),         (0702U << 4) | 017U}
-    };
-    das_word_t m;
+    das_word_t m, entry;
     unsigned int i;
-    unsigned int code;
 
-    m = sixbit_mn(s);
-    if (m == DAS_OP4('J','C','R','Y')) {
-        const char *q;
-
-        q = s;
-        while (*q && !isdigit((unsigned char)*q))
-            q++;
-        *op = 0255U;
-        if (*q == '1' && q[1] == 0)
-            *ac = 02U;
-        else if (*q == '0' && q[1] == 0)
-            *ac = 04U;
-        else if (*q == 0)
-            *ac = 06U;
-        else
-            return 0;
-        return 1;
-    }
+    m = mnemonic_key5(s);
     for (i = 0U; i < (unsigned int)(sizeof(table) / sizeof(table[0])); i++) {
-        if (table[i].name != m)
+        entry = table[i];
+        if ((entry >> 6U) != m)
             continue;
-        code = table[i].code;
-        *op = code >> 4;
-        *ac = code & 017U;
+#if !defined(DAS_NATIVE_LAYOUT_TABLE)
+        if (op != 0) {
+            unsigned int group = (unsigned int)((entry >> 4U) & DAS_W(3));
+            *op = group < 2U ? 0254U + group : 0677U + group;
+            *ac = (unsigned int)(entry & DAS_W(017));
+        }
+#else
+        (void)op;
+        (void)ac;
+#endif
         return 1;
     }
     return 0;
 }
-#endif
-#if defined(DAS_NATIVE_PHASE1_ONLY)
+#endif /* native stage */
+#if defined(DAS_NATIVE_LAYOUT_TABLE)
 /* Pass 1 only needs to know whether a token denotes an instruction when it
  * sizes/canonicalizes literals.  Keep non-base and I/O names as one compact
  * membership table; opcode values belong exclusively to phase 2. */
+#if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 1 || DAS_NATIVE_STAGE == 5
 static int opcode_name_known(const char *s)
 {
     static const das_word_t extra[] = {
@@ -2689,9 +2971,11 @@ static int opcode_name_known(const char *s)
     for (i = 0U; i < (unsigned int)(sizeof(extra) / sizeof(extra[0])); i++)
         if (extra[i] == m)
             return 1;
-    return 0;
+    return lookup_fixed_ac_alias(s, 0, 0);
 }
+#endif /* native stage */
 #else
+#if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 3 || DAS_NATIVE_STAGE == 4
 static int lookup_io(const char *s)
 {
     static const das_word_t table[] = {
@@ -2715,13 +2999,19 @@ static int lookup_io(const char *s)
 }
 static int opcode_name_known(const char *s)
 {
-    return lookup_op(s, (int *)0) >= 0 || lookup_io(s) >= 0;
+    return lookup_op(s, (int *)0) >= 0 || lookup_io(s) >= 0 ||
+        lookup_fixed_ac_alias(s, 0, 0);
 }
+#endif /* native stage */
 #endif
 #if !defined(DAS_NATIVE_PHASE1_ONLY)
+#if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 3 || DAS_NATIVE_STAGE == 4
 static das_word_t das_enc_io(unsigned int dev, unsigned int fn, int ind, int xr, unsigned int y) { return das_mask36((DAS_W(7) << 33) | ((das_word_t)((dev >> 2) & 0177U) << 26) | ((das_word_t)(fn & 7U) << 23) | ((das_word_t)(ind & 1) << 22) | ((das_word_t)(xr & 017) << 18) | (y & DAS_HALF_MASK)); }
+#endif /* native stage */
 #endif
-static int wordfile_seek(struct das_wordfile *wf, unsigned int word)
+#if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 0
+#if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 0
+DAS_RESIDENT_FN int wordfile_seek(struct das_wordfile *wf, unsigned int word)
 {
     long off;
 
@@ -2732,11 +3022,17 @@ static int wordfile_seek(struct das_wordfile *wf, unsigned int word)
 #endif
     return fseek(wf->file, off, SEEK_SET) == 0 ? 0 : -1;
 }
+#endif /* native stage */
+#else
+extern int wordfile_seek(struct das_wordfile *wf, unsigned int word);
+#endif /* resident shared routine */
 #ifdef DAS_NATIVE
 /* Both native scratch I/O directions use the same short-transfer loop.
  * The source buffer is immutable on writes; the read path fills it.
  * Keep the host's byte-stream serialization separate. */
-static int wordfile_transfer(FILE *file, das_word_t *words,
+#if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 0
+#if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 0
+DAS_RESIDENT_FN int wordfile_transfer(FILE *file, das_word_t *words,
                              unsigned int count, int output)
 {
     while (count != 0U) {
@@ -2753,8 +3049,15 @@ static int wordfile_transfer(FILE *file, das_word_t *words,
     }
     return 0;
 }
+#endif /* native stage */
+#else
+extern int wordfile_transfer(FILE *file, das_word_t *words,
+                             unsigned int count, int output);
+#endif /* resident shared routine */
 #endif
-static int wordfile_write(struct das_wordfile *wf,
+#if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 0
+#if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 0
+DAS_RESIDENT_FN int wordfile_write(struct das_wordfile *wf,
                           const das_word_t *words, unsigned int count)
 {
 #ifdef DAS_NATIVE
@@ -2787,7 +3090,13 @@ static int wordfile_write(struct das_wordfile *wf,
     return 0;
 #endif
 }
+#endif /* native stage */
+#else
+extern int wordfile_write(struct das_wordfile *wf,
+                          const das_word_t *words, unsigned int count);
+#endif /* resident shared routine */
 
+#if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 1 || DAS_NATIVE_STAGE == 2 || DAS_NATIVE_STAGE == 3 || DAS_NATIVE_STAGE == 4 || DAS_NATIVE_STAGE == 5
 static int wordfile_read_words(struct das_wordfile *wf,
                                das_word_t *words, unsigned int count)
 {
@@ -2821,8 +3130,11 @@ static int wordfile_read_words(struct das_wordfile *wf,
     return 0;
 #endif
 }
+#endif /* native stage */
 
-static int wordfile_append(struct das_wordfile *wf,
+#if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 0
+#if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 0
+DAS_RESIDENT_FN int wordfile_append(struct das_wordfile *wf,
                            const das_word_t *words,
                            unsigned int count)
 {
@@ -2833,7 +3145,14 @@ static int wordfile_append(struct das_wordfile *wf,
     wf->words += count;
     return 0;
 }
+#endif /* native stage */
+#else
+extern int wordfile_append(struct das_wordfile *wf,
+                           const das_word_t *words,
+                           unsigned int count);
+#endif /* resident shared routine */
 
+#if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 1 || DAS_NATIVE_STAGE == 2 || DAS_NATIVE_STAGE == 3 || DAS_NATIVE_STAGE == 4 || DAS_NATIVE_STAGE == 5
 static int wordfile_read(struct das_wordfile *wf, unsigned int first,
                          das_word_t *words, unsigned int count)
 {
@@ -2924,35 +3243,144 @@ static void sym_record_unpack(
     sym->off = (((record[0] >> 18U) & DAS_HALF_MASK) << 18U) |
         (record[2] & DAS_HALF_MASK);
 }
+#endif /* native stage */
 #ifdef DAS_NATIVE
 /* All native scratch opens and removals occur outside source-line
  * processing.  Reuse the existing 256-character temporary buffer: its
  * contents are dead during store initialization and after source replay. */
-static int scratch_path(const char *base, const char *suffix)
+#if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 0
+#if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 0
+DAS_RESIDENT_FN int scratch_path(const char *base,
+#ifdef DAS_NATIVE_STAGE
+    unsigned int suffix
+#else
+    const char *suffix
+#endif
+    )
 {
+#ifdef DAS_NATIVE_STAGE
+    size_t n = strlen(base);
+    if (n + 1U > KPATH_MAX_CHARS)
+        return -1;
+    memcpy(das_native_tmp, base, n);
+    das_native_tmp[n] = (char)suffix;
+    das_native_tmp[n+1U] = 0;
+    return 0;
+#else
     return private_path_make_v1(base, das_native_tmp,
         KPATH_MAX_CHARS + 1U, suffix);
+#endif
 }
+#endif /* native stage */
+#else
+extern int scratch_path(const char *base,
+#ifdef DAS_NATIVE_STAGE
+    unsigned int suffix
+#else
+    const char *suffix
+#endif
+    );
+#endif /* resident shared routine */
 
-static int scratch_open(struct das_wordfile *wf, const char *base,
+#if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 0
+#if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 0
+DAS_RESIDENT_FN int scratch_open(struct das_wordfile *wf, const char *base,
                         const char *suffix)
 {
+#ifdef DAS_NATIVE_STAGE
+    kword_t packed[DAS_NATIVE_PATH_WORDS];
+    struct vfs_stat st;
+    int fd;
+
+    /* Y,T,P,R,O,M uniquely identify the six private file kinds. */
+    wf->suffix = suffix[2] == 'O' ? 'O' : (unsigned int)suffix[3];
+    if (scratch_path(base, wf->suffix) != 0 ||
+        das_native_pack_path(das_native_tmp, packed) != 0)
+        return -1;
+    /* Live process slots are distinct. Refuse stale names, never
+     * truncate a pre-existing private file. OPEN lacks O_EXCL. */
+    if (dsys_stat(packed, &st) == 0)
+        return -1;
+    fd = dsys_open(packed, SYS_O_RDWR | SYS_O_CREAT);
+    if (fd < 0)
+        return -1;
+    wf->file = das_native_alloc_file(fd);
+    if (wf->file == 0) {
+        (void)dsys_close(fd);
+        (void)dsys_unlink(packed);
+        return -1;
+    }
+    return 0;
+#else
     wf->suffix = suffix;
     if (scratch_path(base, suffix) != 0)
         return -1;
     (void)remove(das_native_tmp);
     wf->file = fopen(das_native_tmp, "w+b");
     return wf->file == 0 ? -1 : 0;
+#endif
 }
+#endif /* native stage */
+#else
+extern int scratch_open(struct das_wordfile *wf, const char *base,
+                        const char *suffix);
+#endif /* resident shared routine */
 
-static void scratch_remove(struct asmctx *c, struct das_wordfile *wf)
+#if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 0
+#if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 0
+DAS_RESIDENT_FN void scratch_remove(struct asmctx *c, struct das_wordfile *wf)
 {
     if (wf->suffix != 0 &&
         scratch_path(c->scratch_base, wf->suffix) == 0)
         (void)remove(das_native_tmp);
 }
+#endif /* native stage */
+#else
+extern void scratch_remove(struct asmctx *c, struct das_wordfile *wf);
+#endif /* resident shared routine */
 #endif
+#ifdef DAS_HOST
+/* Configured host spills use the same directory for both phases.
+ * mkstemp is exclusive; unlink anonymous stores immediately. */
+static int host_scratch_create_v1(char *path, size_t cap)
+{
+    const char *dir = getenv("DAS_SCRATCH");
+    size_t n;
+
+    if (!dir || !*dir)
+        return -1;
+    n = strlen(dir);
+    if (n + sizeof("/DAS-XXXXXX") > cap)
+        return -1;
+    memcpy(path, dir, n);
+    memcpy(path + n, "/DAS-XXXXXX", sizeof("/DAS-XXXXXX"));
+    return mkstemp(path);
+}
+
+static FILE *host_scratch_file_v1(void)
+{
+    char path[DAS_MAX_LINE * 2U];
+    FILE *f;
+    int fd;
+
+    if (getenv("DAS_SCRATCH") == 0)
+        return tmpfile();
+    fd = host_scratch_create_v1(path, sizeof(path));
+    if (fd < 0)
+        return 0;
+    if (unlink(path) != 0) {
+        close(fd);
+        return 0;
+    }
+    f = fdopen(fd, "w+b");
+    if (!f)
+        close(fd);
+    return f;
+}
+#endif
+
 #if !defined(DAS_PHASE2_PROGRAM) && !defined(DAS_NATIVE_PHASE2_ONLY)
+#if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 6
 static int store_init(struct asmctx *c, const char *scratch_base)
 {
     memset(&c->sym_store, 0, sizeof(c->sym_store));
@@ -2992,16 +3420,16 @@ static int store_init(struct asmctx *c, const char *scratch_base)
     }
 #else
     (void)scratch_base;
-    c->sym_store.spill.file = tmpfile();
+    c->sym_store.spill.file = host_scratch_file_v1();
     if (c->sym_store.spill.file == 0)
         return -1;
-    c->lit_store.spill.file = tmpfile();
+    c->lit_store.spill.file = host_scratch_file_v1();
     if (c->lit_store.spill.file == 0) {
         fclose(c->sym_store.spill.file);
         c->sym_store.spill.file = 0;
         return -1;
     }
-    c->rept_spill.file = tmpfile();
+    c->rept_spill.file = host_scratch_file_v1();
     if (c->rept_spill.file == 0) {
         fclose(c->lit_store.spill.file);
         c->lit_store.spill.file = 0;
@@ -3009,7 +3437,7 @@ static int store_init(struct asmctx *c, const char *scratch_base)
         c->sym_store.spill.file = 0;
         return -1;
     }
-    c->ir_spill.file = tmpfile();
+    c->ir_spill.file = host_scratch_file_v1();
     if (c->ir_spill.file == 0) {
         fclose(c->rept_spill.file);
         c->rept_spill.file = 0;
@@ -3022,11 +3450,12 @@ static int store_init(struct asmctx *c, const char *scratch_base)
 #endif
     return 0;
 }
+#endif /* native stage */
 
 #endif
 
 #if !defined(DAS_NATIVE_PHASE1_ONLY) && \
-    (defined(DAS_NATIVE) || defined(DAS_PHASE2_PROGRAM))
+    (defined(DAS_NATIVE_PHASE2_ONLY) || defined(DAS_PHASE2_PROGRAM))
 static int store_init_phase2(struct asmctx *c, const char *scratch_base)
 {
     memset(&c->sym_store, 0, sizeof(c->sym_store));
@@ -3048,10 +3477,10 @@ static int store_init_phase2(struct asmctx *c, const char *scratch_base)
     }
 #else
     (void)scratch_base;
-    c->sym_store.spill.file = tmpfile();
+    c->sym_store.spill.file = host_scratch_file_v1();
     if (c->sym_store.spill.file == 0)
         return -1;
-    c->lit_store.spill.file = tmpfile();
+    c->lit_store.spill.file = host_scratch_file_v1();
     if (c->lit_store.spill.file == 0) {
         fclose(c->sym_store.spill.file);
         c->sym_store.spill.file = 0;
@@ -3062,9 +3491,10 @@ static int store_init_phase2(struct asmctx *c, const char *scratch_base)
 }
 #endif
 
+#if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 0
 static void store_close(struct asmctx *c)
 {
-#if defined(DAS_NATIVE) && defined(DAS_NATIVE_PHASE2_ONLY)
+#if defined(DAS_NATIVE) && !defined(DAS_NATIVE_PHASE1_ONLY)
     if (c->relmap_spill.file != 0) {
         fclose(c->relmap_spill.file);
         c->relmap_spill.file = 0;
@@ -3107,15 +3537,19 @@ static void store_close(struct asmctx *c)
 #endif
     }
 }
+#endif /* native stage */
+#if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 1 || DAS_NATIVE_STAGE == 2 || DAS_NATIVE_STAGE == 3 || DAS_NATIVE_STAGE == 4 || DAS_NATIVE_STAGE == 5
 static void sym_copy(struct sym *dst, const struct sym *src)
 {
     strcopy(dst->name, src->name, sizeof(dst->name));
     dst->sec = src->sec;
     dst->off = src->off;
 }
+#endif /* native stage */
 /* Share the same spill record and cache mechanics across normal symbols,
  * visibility/indexed-XCT markers and DOBJ globals.  Only the caller's
  * hash namespace differs; no extra resident index is required. */
+#if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 1 || DAS_NATIVE_STAGE == 2 || DAS_NATIVE_STAGE == 3 || DAS_NATIVE_STAGE == 4 || DAS_NATIVE_STAGE == 5
 static int find_sym_hashed(struct asmctx *c, const char *name,
                            das_word_t hash, struct sym *out)
 {
@@ -3192,11 +3626,14 @@ static void add_sym_hashed(struct asmctx *c, const char *name,
     cache->sym.sec = sec;
     cache->sym.off = value & DAS_WORD_MASK;
 }
+#endif /* native stage */
+#if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 1 || DAS_NATIVE_STAGE == 2 || DAS_NATIVE_STAGE == 5
 static void add_sym(struct asmctx *c, const char *name, int sec,
                     das_word_t value)
 {
     add_sym_hashed(c, name, sym_hash(name), sec, value);
 }
+#endif /* native stage */
 
 /* Indexed XCT can enter any word in its target table.  Keep a distinct
  * spill-backed marker namespace so this information costs no fixed RAM. */
@@ -3227,6 +3664,7 @@ static void mark_indexed_xct_target(struct asmctx *c, const char *name)
 #endif
 
 #if !defined(DAS_NATIVE_PHASE2_ONLY)
+#if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 1 || DAS_NATIVE_STAGE == 5
 static das_word_t visibility_hash(const char *name)
 {
     return das_mask36(sym_hash(name) ^ DAS_W(0525252525252));
@@ -3263,7 +3701,9 @@ static void mark_symbol_visible(struct asmctx *c, const char *name)
     store->heads[bucket] = ref;
     store->records = ref;
 }
+#endif /* native stage */
 
+#if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 1
 static int symbol_visible_here(struct asmctx *c, const char *name)
 {
     struct sym marker;
@@ -3272,12 +3712,14 @@ static int symbol_visible_here(struct asmctx *c, const char *name)
         return 0;
     return (unsigned int)(marker.off & DAS_HALF_MASK) <= c->source_serial;
 }
+#endif /* native stage */
 #endif
 
 #ifdef DAS_NATIVE
 /* Native global declarations use spill-backed symbol records.  The
  * distinct hash domain makes a stable 1-based DOBJ symbol index without
  * retaining a name array in resident memory. */
+#if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 1 || DAS_NATIVE_STAGE == 2 || DAS_NATIVE_STAGE == 3 || DAS_NATIVE_STAGE == 4 || DAS_NATIVE_STAGE == 5
 static das_word_t native_obj_hash(const char *name)
 {
     return das_mask36(sym_hash(name) ^ DAS_W(0363636363636));
@@ -3311,8 +3753,10 @@ static unsigned int obj_global_add(struct asmctx *c, const char *name)
     c->obj_global_count = next;
     return next;
 }
+#endif /* native stage */
 
 #if !defined(DAS_NATIVE_PHASE2_ONLY)
+#if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 1
 static int native_obj_global_list(struct asmctx *c, const char *rest)
 {
     const char *p;
@@ -3341,23 +3785,13 @@ static int native_obj_global_list(struct asmctx *c, const char *rest)
             return -1;
     }
 }
+#endif /* native stage */
 #endif
 
 #if !defined(DAS_NATIVE_PHASE1_ONLY)
 /* DOBJ relocation triples are appended directly to a disk-backed wordfile.
  * Native DAS2 retains only a count, not an array proportional to image size. */
-static das_word_t obj_18_addend(das_word_t addend)
-{
-    unsigned int lh;
-    unsigned int rh;
-
-    lh = (unsigned int)((addend >> 18U) & DAS_HALF_MASK);
-    rh = DAS_MASK18(addend);
-    if (lh == DAS_HALF_MASK && (rh & 0400000U) != 0U)
-        return DAS_WORD(DAS_HALF_MASK, rh);
-    return DAS_WORD(0U, rh);
-}
-
+#if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 3 || DAS_NATIVE_STAGE == 4
 static int obj_reloc_add(struct asmctx *c, int loc_sec, unsigned int offset,
                          int type, int target_sec, unsigned int symbol,
                          das_word_t addend)
@@ -3372,16 +3806,22 @@ static int obj_reloc_add(struct asmctx *c, int loc_sec, unsigned int offset,
         type < DAS_OBJ_RELOC_LOCAL_RH18 ||
         (type > DAS_OBJ_RELOC_SYMBOL_LH18 && type != DAS_OBJ_RELOC_WORD36))
         return -1;
+    if (type != DAS_OBJ_RELOC_WORD36 && !DAS_ADDEND18_OK(addend)) {
+        fprintf(stderr, DAS_DIAG("das: reloc range\n",
+            "das: halfword relocation addend out of range\n"));
+        return -1;
+    }
     record[0] = DAS_WORD(((unsigned int)loc_sec << 15U) |
         ((unsigned int)type << 12U) |
         ((unsigned int)target_sec << 9U), offset);
     record[1] = DAS_WORD(0U, symbol);
-    record[2] = type == DAS_OBJ_RELOC_WORD36 ? addend : obj_18_addend(addend);
+    record[2] = addend;
     if (wordfile_append(&c->obj_reloc_spill, record, 3U) != 0)
         return -1;
     c->obj_reloc_count++;
     return 0;
 }
+#endif /* native stage */
 #endif
 #endif
 
@@ -3478,24 +3918,6 @@ static int obj_parse_global_list(struct asmctx *c, const char *rest)
     }
 }
 
-/*
- * DOBJ1 RH18 relocations carry only the address-field arithmetic addend.
- * The containing section word retains its left half, which may contain
- * opcode bits or GCC pointer metadata.  Preserve a sign-extended negative
- * RH18 addend; otherwise serialize only the unsigned RH18 contribution.
- */
-static das_word_t obj_18_addend(das_word_t addend)
-{
-    unsigned int lh;
-    unsigned int rh;
-
-    lh = (unsigned int)((addend >> 18) & DAS_HALF_MASK);
-    rh = DAS_MASK18(addend);
-    if (lh == DAS_HALF_MASK && (rh & 0400000U) != 0U)
-        return DAS_WORD(DAS_HALF_MASK, rh);
-    return DAS_WORD(0U, rh);
-}
-
 static int obj_reloc_add(struct asmctx *c, int loc_sec, unsigned int offset,
                          int type, int target_sec, unsigned int symbol,
                          das_word_t addend)
@@ -3504,6 +3926,10 @@ static int obj_reloc_add(struct asmctx *c, int loc_sec, unsigned int offset,
     unsigned int cap;
     struct das_obj_reloc *r;
 
+    if (type <= DAS_OBJ_RELOC_SYMBOL_LH18 && !DAS_ADDEND18_OK(addend)) {
+        fprintf(stderr, "das: halfword relocation addend out of range\n");
+        return -1;
+    }
     if (c->obj_reloc_count == c->obj_reloc_cap) {
         cap = c->obj_reloc_cap == 0U ? 64U : c->obj_reloc_cap * 2U;
         nv = (struct das_obj_reloc *)realloc(c->obj_relocs,
@@ -3519,9 +3945,7 @@ static int obj_reloc_add(struct asmctx *c, int loc_sec, unsigned int offset,
     r->type = type;
     r->target_sec = target_sec;
     r->symbol = symbol;
-    r->addend = type == DAS_OBJ_RELOC_LOCAL_ADDR30 ||
-        type == DAS_OBJ_RELOC_SYMBOL_ADDR30 ||
-        type == DAS_OBJ_RELOC_WORD36 ? addend : obj_18_addend(addend);
+    r->addend = addend;
     return 0;
 }
 #endif
@@ -3564,47 +3988,69 @@ static int write_labels_file(struct asmctx *c, const char *path)
     return 0;
 }
 #endif
+#if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 1 || DAS_NATIVE_STAGE == 3 || DAS_NATIVE_STAGE == 4
 static unsigned int lit_record_words(unsigned int len)
 {
     return 1U + (len + DAS_TARGET_CHARS_PER_WORD - 1U) /
         DAS_TARGET_CHARS_PER_WORD;
 }
+#endif /* native stage */
 /* Classify the leading literal token without allocating a second parser.
  * The same classification is needed when freezing SET references and
  * when computing the number of literal words in the image.
  */
-static int literal_first_token_is_operator(const char *expr, const char *end,
-                                           int prefix_ok);
+static int literal_operator(const char *name);
 
-static unsigned int literal_image_words(const char *expr, unsigned int len)
+static char *long_field_end(char *p);
+
+#if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 1 || DAS_NATIVE_STAGE == 3 || DAS_NATIVE_STAGE == 4 || DAS_NATIVE_STAGE == 5
+static int literal_word_operator(const char *p)
 {
-    char tmp[DAS_MAX_LINE];
-    char *p;
-    char *q;
-    char *comma;
+    char name[9];
+    const char *q;
+    unsigned int n;
 
-    if (len >= DAS_MAX_LINE)
-        len = DAS_MAX_LINE - 1U;
-    memcpy(tmp, expr, len);
-    tmp[len] = 0;
-    p = skipws(tmp);
+    while (isspace((unsigned char)*p))
+        p++;
     q = p;
-    while (*q != 0 && !isspace((unsigned char)*q) && *q != ',') {
-        /* Parenthesized pseudo-operators include their own commas.
-         * Recognize the operator even without intervening whitespace. */
+    while (*q && *q != ']' && *q != ',' &&
+           !isspace((unsigned char)*q)) {
         if (*p == '%' && *q == '(')
             break;
         q++;
+        if (char_distance(p, q) >= sizeof(name))
+            return 0;
     }
-    if (q != p && literal_first_token_is_operator(p, q, 0))
-        return 1U;
-    if (strstr(p, ",,") != 0)
-        return 1U;
-    comma = strchr(p, ',');
-    if (comma != 0 && strchr(comma + 1, ',') == 0)
-        return 2U;
-    return 1U;
+    n = (unsigned int)char_distance(p, q);
+    memcpy(name, p, n);
+    name[n] = 0;
+    return literal_operator(name);
 }
+
+static char *literal_pair_separator(const char *expr, unsigned int len)
+{
+    const char *end = expr + len;
+    char *comma, *next;
+
+    if (literal_word_operator(expr))
+        return 0;
+    comma = long_field_end((char *)expr);
+    if (!comma || comma >= end || *comma != ',' || comma[1] == ',')
+        return 0;
+    next = long_field_end(comma + 1);
+    if (next && next < end && *next == ',')
+        return 0;
+    return comma;
+}
+#endif /* native stage */
+
+#if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 1 || DAS_NATIVE_STAGE == 3 || DAS_NATIVE_STAGE == 4
+static unsigned int literal_image_words(const char *expr, unsigned int len)
+{
+    return literal_pair_separator(expr, len) ? 2U : 1U;
+}
+#endif /* native stage */
+#if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 1 || DAS_NATIVE_STAGE == 3 || DAS_NATIVE_STAGE == 4 || DAS_NATIVE_STAGE == 5
 static char *das_format_u10_digits(char *out, unsigned int value)
 {
     if (value >= 10U)
@@ -3621,7 +4067,9 @@ static unsigned int das_format_u10(char *out, unsigned int value)
     *end = 0;
     return (unsigned int)strlen(out);
 }
+#endif /* native stage */
 
+#if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 5
 static void das_format_octal(char *out, das_word_t value)
 {
     char *p;
@@ -3641,12 +4089,14 @@ static void das_format_octal(char *out, das_word_t value)
     }
     *p = 0;
 }
+#endif /* native stage */
 
 /* All snapshot callers provide at least DAS_MAX_NAME+1 bytes.
  * The seven-character prefix plus an unsigned 36-bit decimal generation
  * needs no more than 18 bytes including its terminator.  Format directly
  * into the caller's buffer, without an intermediate name and copy.
  */
+#if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 1 || DAS_NATIVE_STAGE == 3 || DAS_NATIVE_STAGE == 4 || DAS_NATIVE_STAGE == 5
 static void set_snapshot_name(unsigned int generation, char *name)
 {
     memcpy(name, "%$DAS$S", 7U);
@@ -3669,6 +4119,86 @@ static int set_snapshot_lookup(struct asmctx *c, const struct sym *set_sym,
         return 0;
     return (snapshot->sec & DAS_SYM_KIND_MASK) == DAS_SYM_KIND_EQU;
 }
+#endif /* native stage */
+
+/* External aliases have two independent values: the addend and the
+ * one-based object symbol ID. Use a private hash domain for the latter.
+ * Both records survive the existing symbol spill and native phase stream. */
+#if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 1 || DAS_NATIVE_STAGE == 2 || DAS_NATIVE_STAGE == 3 || DAS_NATIVE_STAGE == 4 || DAS_NATIVE_STAGE == 5
+static das_word_t assignment_symbol_hash(const char *name)
+{
+    return das_mask36(sym_hash(name) ^ DAS_W(0616161616161));
+}
+
+static unsigned int assignment_identity(struct asmctx *c, const char *name,
+                                        int sec)
+{
+    struct sym marker;
+
+    if (!find_sym_hashed(c, name, assignment_symbol_hash(name), &marker) ||
+        marker.sec != (sec | DAS_SYM_KIND_VIS) ||
+        marker.off == DAS_W(0) ||
+        marker.off > (sec == DAS_SEC_EXT ? c->obj_global_count :
+                      c->sym_store.records))
+        return 0U;
+    return (unsigned int)marker.off;
+}
+#endif /* native stage */
+
+#if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 2 || DAS_NATIVE_STAGE == 5
+static void assignment_define_value(struct asmctx *c, const char *name,
+                                     int sec, int kind, das_word_t value)
+{
+    if (sec == DAS_SEC_EXT || sec == DAS_SEC_FWD || sec == DAS_SEC_DEFER)
+        add_sym_hashed(c, name, assignment_symbol_hash(name),
+            sec | DAS_SYM_KIND_VIS,
+            sec == DAS_SEC_DEFER ? DAS_W(0) : (das_word_t)c->eval_symbol);
+    add_sym(c, name, sec | kind, value);
+}
+#endif /* native stage */
+
+/* The first pass must not turn a not-yet-defined local into an import.
+ * A forward anchor is a private spill record whose number is a stable
+ * expression base, independent of the eventual DOBJ symbol index. */
+#if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 1 || DAS_NATIVE_STAGE == 2 || DAS_NATIVE_STAGE == 3 || DAS_NATIVE_STAGE == 4 || DAS_NATIVE_STAGE == 5
+static das_word_t forward_anchor_hash(const char *name)
+{
+    return das_mask36(sym_hash(name) ^ DAS_W(0434343434343));
+}
+#endif /* native stage */
+
+#if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 1 || DAS_NATIVE_STAGE == 3 || DAS_NATIVE_STAGE == 4 || DAS_NATIVE_STAGE == 5
+static unsigned int forward_anchor(struct asmctx *c, const char *name,
+                                   int create, int local_label)
+{
+    struct sym marker;
+    unsigned int ref;
+
+    if (find_sym_hashed(c, name, forward_anchor_hash(name), &marker))
+        return (unsigned int)marker.off;
+    if (!create)
+        return 0U;
+    if (c->sym_store.records >= DAS_HALF_MASK)
+        die("too many forward references");
+    ref = c->sym_store.records + 1U;
+    add_sym_hashed(c, name, forward_anchor_hash(name),
+        (local_label ? DAS_SEC_DEFER : DAS_SEC_FWD) | DAS_SYM_KIND_VIS,
+        (das_word_t)ref);
+    c->forward_records++;
+    return ref;
+}
+#endif /* native stage */
+
+/* Once a SET literal captured a symbolic snapshot in pass 1, use the
+ * same key in pass 2 even if final resolution made its value absolute. */
+#if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 5
+static int symbolic_snapshot(struct asmctx *c, const char *name)
+{
+    struct sym marker;
+
+    return find_sym_hashed(c, name, assignment_symbol_hash(name), &marker) &&
+        (marker.sec & DAS_SYM_KIND_MASK) == DAS_SYM_KIND_VIS;
+}
 
 static void set_snapshot_define(struct asmctx *c, unsigned int generation,
                                 int sec, das_word_t value)
@@ -3676,74 +4206,36 @@ static void set_snapshot_define(struct asmctx *c, unsigned int generation,
     char name[DAS_MAX_NAME + 1];
 
     set_snapshot_name(generation, name);
-    add_sym(c, name, sec | DAS_SYM_KIND_EQU, value);
+    assignment_define_value(c, name, sec, DAS_SYM_KIND_EQU, value);
 }
+#endif /* native stage */
 
-#ifndef DAS_NATIVE
-static int set_reloc_store(struct asmctx *c, unsigned int generation)
+/* Return 2 for a word wrapper, 3 for slash-quoted SIXBIT,
+ * 1 for another operator, and 0 for an ordinary symbol. */
+#if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 1 || DAS_NATIVE_STAGE == 3 || DAS_NATIVE_STAGE == 4 || DAS_NATIVE_STAGE == 5
+static int literal_operator(const char *name)
 {
-    struct das_set_reloc *nv;
-    unsigned int cap;
-    struct das_set_reloc *m;
+    enum das_token token;
 
-    if (!c->object_mode || generation == 0U)
-        return 0;
-    if (generation > c->set_reloc_cap) {
-        cap = c->set_reloc_cap == 0U ? 16U : c->set_reloc_cap;
-        while (cap < generation)
-            cap *= 2U;
-        nv = (struct das_set_reloc *)realloc(c->set_relocs,
-            cap * sizeof(*nv));
-        if (nv == 0)
-            return -1;
-        memset(nv + c->set_reloc_cap, 0,
-            (cap - c->set_reloc_cap) * sizeof(*nv));
-        c->set_relocs = nv;
-        c->set_reloc_cap = cap;
-    }
-    m = &c->set_relocs[generation - 1U];
-    m->valid = c->eval_reloc_kind != 0;
-    m->reloc_kind = c->eval_reloc_kind;
-    m->target_sec = c->eval_target_sec;
-    m->symbol = c->eval_symbol;
-    m->addend = c->eval_addend;
-    return 0;
-}
-
-#endif
-
-static int literal_first_token_is_operator(const char *expr, const char *end,
-                                           int prefix_ok)
-{
-    char name[DAS_MAX_NAME + 1];
-    unsigned int n;
-    unsigned int copylen;
-
-    n = (unsigned int)(end - expr);
-    if (n == 0U || n > DAS_MAX_NAME)
-        return 0;
-    copylen = n;
-    if (*expr == '.') {
-        expr++;
-        copylen--;
-    }
-    memcpy(name, expr, copylen);
-    name[copylen] = 0;
-    if (opcode_name_known(name))
+    if (*name == '.')
+        name++;
+    token = classify_token(0, name);
+    if (token >= DAS_TOK_WORD && token <= DAS_TOK_LONG)
+        return 2;
+    if (token == DAS_TOK_SIXBIT)
+        return 3;
+    if (token >= DAS_TOK_POINT && token <= DAS_TOK_OWGBP)
         return 1;
-    if (pref_i(name, "%WORD36", 7) && (prefix_ok || n == 7U))
+    if (opcode_name_known(name) ||
+        streqi(name, "%WORD36") || streqi(name, "%EXIND"))
         return 1;
 #ifndef DAS_NATIVE
-    if (pref_i(name, "%GADDR", 6) && (prefix_ok || n == 6U))
+    if (streqi(name, "%GADDR"))
         return 1;
 #endif
-    if ((pref_i(name, "POINT", 5) && (prefix_ok || n == 5U)) ||
-        (pref_i(name, "GIW", 3) && (prefix_ok || n == 3U)) ||
-        (pref_i(name, "OWGBP", 5) && (prefix_ok || n == 5U)) ||
-        (pref_i(name, "%EXIND", 6) && (prefix_ok || n == 6U)))
-        return 1;
     return 0;
 }
+#endif /* native stage */
 
 /*
  * Freeze mutable .set references at the literal's source position.  Absolute
@@ -3752,6 +4244,66 @@ static int literal_first_token_is_operator(const char *expr, const char *end,
  * This keeps ordinary text deduplication while making .set-sensitive literals
  * compare by semantics rather than by their mutable source spelling.
  */
+#ifdef DAS_NATIVE_STAGE
+struct das_cold_request_v1 {
+    unsigned int operation;
+    void *data;
+};
+extern int das_cold_call_v1(unsigned int operation, void *data);
+#endif
+
+#if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 5
+static void literal_mark_pair(const char *expr, const char *p,
+                              const char *end, das_word_t *fields)
+{
+    const char *comma = literal_pair_separator(p,
+        (unsigned int)char_distance(p, end));
+
+    if (comma) {
+        unsigned int off = (unsigned int)char_distance(expr, comma);
+        fields[off >> 5] |= DAS_W(1) << (off & 31U);
+    }
+}
+#endif /* native stage */
+
+#ifdef DAS_NATIVE_STAGE
+struct das_cold_literal_canonicalize_v1 {
+    struct asmctx *c;
+    const char *expr;
+    unsigned int len;
+    char *out;
+    unsigned int cap;
+};
+#endif
+#if defined(DAS_NATIVE_STAGE) && (DAS_NATIVE_STAGE == 1 || DAS_NATIVE_STAGE == 3 || DAS_NATIVE_STAGE == 4)
+#if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 1 || DAS_NATIVE_STAGE == 3 || DAS_NATIVE_STAGE == 4
+static int literal_canonicalize(struct asmctx *c, const char *expr,
+                                unsigned int len, char *out,
+                                unsigned int cap)
+{
+    struct das_cold_literal_canonicalize_v1 a;
+
+    /* Without any SET definitions visible in layout, or anywhere in
+     * the completed layout during replay, canonicalization is exactly
+     * an identity copy. Preserve the old fallback on a short buffer.
+     * Do not use the replay's reset set_serial as the global fact. */
+    if ((c->pass1_active ? c->set_serial : c->layout_set_count) == 0U) {
+        if (len >= DAS_MAX_LINE || len >= cap)
+            return -1;
+        memcpy(out, expr, len);
+        out[len] = 0;
+        return (int)len;
+    }
+    a.c = c;
+    a.expr = expr;
+    a.len = len;
+    a.out = out;
+    a.cap = cap;
+    return das_cold_call_v1(10U, &a);
+}
+#endif /* native stage */
+#else
+#if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 5
 static int literal_canonicalize(struct asmctx *c, const char *expr,
                                 unsigned int len, char *out,
                                 unsigned int cap)
@@ -3760,26 +4312,35 @@ static int literal_canonicalize(struct asmctx *c, const char *expr,
     const char *end;
     unsigned int used;
     int quote;
+    das_word_t fields[(DAS_MAX_LINE + 31U) / 32U];
     int first_token;
 
-    if (cap == 0U)
+    if (cap == 0U || len >= DAS_MAX_LINE)
         goto fail;
     p = expr;
     end = expr + len;
     used = 0U;
     quote = 0;
     first_token = 1;
+    memset(fields, 0, sizeof(fields));
+    literal_mark_pair(expr, p, end, fields);
     while (p < end) {
         if (quote != 0) {
             if (used + 1U >= cap)
                 goto fail;
             out[used++] = *p;
-            if (*p == quote)
+            if (quote != '/' && *p == '\\' && p + 1 < end) {
+                if (used + 1U >= cap)
+                    goto fail;
+                out[used++] = *++p;
+            } else if (*p == quote)
                 quote = 0;
             p++;
             continue;
         }
-        if (*p == '\'' || *p == '"') {
+        if (*p == '\'' || *p == '"' ||
+            (first_token == 2 && *p == '/')) {
+            first_token = 0;
             quote = (unsigned char)*p;
             if (used + 1U >= cap)
                 goto fail;
@@ -3793,7 +4354,8 @@ static int literal_canonicalize(struct asmctx *c, const char *expr,
             char rep[DAS_MAX_NAME + 24];
             unsigned int n;
             struct sym sym;
-            int replace;
+            int replace, operator_token = 0;
+            const char *tail;
 
             q = p + 1;
             while (q < end && isname((unsigned char)*q))
@@ -3803,8 +4365,13 @@ static int literal_canonicalize(struct asmctx *c, const char *expr,
             if (n <= DAS_MAX_NAME) {
                 memcpy(name, p, n);
                 name[n] = 0;
-                if (!(first_token && literal_first_token_is_operator(p, q, 1)) &&
-                    find_sym(c, name, &sym) &&
+                tail = q;
+                while (tail < end && isspace((unsigned char)*tail))
+                    tail++;
+                if (first_token == 1 && tail < end && *tail != ']' &&
+                    (tail != q || *tail == '('))
+                    operator_token = literal_operator(name);
+                if (!operator_token && find_sym(c, name, &sym) &&
                     (sym.sec & DAS_SYM_KIND_MASK) == DAS_SYM_KIND_SET)
                     replace = 1;
             }
@@ -3815,7 +4382,8 @@ static int literal_canonicalize(struct asmctx *c, const char *expr,
 
                 generation = (unsigned int)(sym.off & DAS_HALF_MASK);
                 if (set_snapshot_lookup(c, &sym, &snapshot) &&
-                    (snapshot.sec & DAS_SYM_SEC_MASK) == DAS_SEC_ABS) {
+                    (snapshot.sec & DAS_SYM_SEC_MASK) == DAS_SEC_ABS &&
+                    !symbolic_snapshot(c, snapshot.name)) {
                     rep[0] = '0';
                     das_format_octal(rep + 1, snapshot.off & DAS_WORD_MASK);
                 } else {
@@ -3829,10 +4397,16 @@ static int literal_canonicalize(struct asmctx *c, const char *expr,
             memcpy(out + used, source, n);
             used += n;
             p = q;
-            first_token = 0;
+            first_token = operator_token > 1 ? operator_token - 1 : 0;
             continue;
         }
-        if (!isspace((unsigned char)*p))
+        if (*p == '[') {
+            first_token = 1;
+            literal_mark_pair(expr, p + 1, end, fields);
+        } else if (*p == ',') {
+            unsigned int off = (unsigned int)char_distance(expr, p);
+            first_token = (fields[off >> 5] & (DAS_W(1) << (off & 31U))) != 0;
+        } else if (!isspace((unsigned char)*p))
             first_token = 0;
         if (used + 1U >= cap)
             goto fail;
@@ -3844,7 +4418,10 @@ static int literal_canonicalize(struct asmctx *c, const char *expr,
 fail:
     return -1;
 }
+#endif /* native stage */
+#endif
 
+#if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 1 || DAS_NATIVE_STAGE == 3 || DAS_NATIVE_STAGE == 4
 static int lit_find_text(struct asmctx *c, const char *expr,
                          unsigned int len, unsigned int *image_off)
 {
@@ -3922,7 +4499,9 @@ static int lit_find_text(struct asmctx *c, const char *expr,
     }
     return 0;
 }
+#endif /* native stage */
 #if !defined(DAS_NATIVE_PHASE2_ONLY)
+#if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 1
 static void add_lit_text(struct asmctx *c, const char *expr, size_t n)
 {
     das_word_t record[DAS_LIT_RECORD_WORDS];
@@ -3950,8 +4529,10 @@ static void add_lit_text(struct asmctx *c, const char *expr, size_t n)
     c->lit_store.words += words;
     c->lit_store.image_words += literal_image_words(expr, len);
 }
+#endif /* native stage */
 #endif
 #if !defined(DAS_NATIVE_PHASE1_ONLY)
+#if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 4
 static void lit_stream_reset(struct asmctx *c)
 {
     c->lit_store.read_next = 0U;
@@ -4009,13 +4590,17 @@ static int lit_read_next(struct asmctx *c, char *expr, unsigned int cap)
     c->lit_store.read_records++;
     return 0;
 }
+#endif /* native stage */
 #endif
 
+#if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 1 || DAS_NATIVE_STAGE == 2 || DAS_NATIVE_STAGE == 3 || DAS_NATIVE_STAGE == 4 || DAS_NATIVE_STAGE == 5
 static unsigned int text_total(struct asmctx *c)
 {
     return c->loc[DAS_SEC_TEXT] + c->lit_store.image_words;
 }
 static unsigned int sec_base(struct asmctx *c, int sec) { if (sec == DAS_SEC_ABS || sec == DAS_SEC_REL || sec == DAS_SEC_TEXT) return 0; if (sec == DAS_SEC_DATA) return text_total(c); return text_total(c) + c->loc[DAS_SEC_DATA]; }
+#endif /* native stage */
+#if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 1 || DAS_NATIVE_STAGE == 3 || DAS_NATIVE_STAGE == 4 || DAS_NATIVE_STAGE == 5
 static void strip_brackets(char *s) { char *p = skipws(s); size_t n; if (p != s) memmove(s, p, strlen(p) + 1); n = strlen(s); while (n && isspace((unsigned char)s[n - 1])) s[--n] = 0; if (n >= 2 && s[0] == '[' && s[n - 1] == ']') { memmove(s, s + 1, n - 2); s[n - 2] = 0; } }
 static __inline__ int
 parse_expr_integer_base(char **pp, das_word_t *value, int default_base)
@@ -4055,15 +4640,16 @@ parse_expr_integer_base(char **pp, das_word_t *value, int default_base)
     *pp = end;
     return 0;
 }
+#endif /* native stage */
 
-#if !defined(DAS_NATIVE_PHASE1_ONLY) || DAS_ENABLE_OPTIMIZER
+#if DAS_ENABLE_OPTIMIZER
 static __inline__ int parse_expr_integer(char **pp, das_word_t *value)
 {
     return parse_expr_integer_base(pp, value, 8);
 }
 #endif
 
-static int opt_octal_ac(const char **pp, unsigned int *ac);
+static int parse_octal_field(const char **pp, unsigned int *ac, unsigned int limit);
 
 #if DAS_ENABLE_OPTIMIZER
 static int opt_move_literal_immediate(struct das_parsed_line *parsed,
@@ -4112,26 +4698,7 @@ struct expr_value {
     unsigned int symbol;
 };
 
-#ifndef DAS_NATIVE
-static int set_reloc_apply(struct asmctx *c, unsigned int generation,
-                           struct expr_value *out)
-{
-    struct das_set_reloc *m;
-
-    if (!c->object_mode || generation == 0U ||
-        generation > c->set_reloc_cap)
-        return 0;
-    m = &c->set_relocs[generation - 1U];
-    if (!m->valid)
-        return 0;
-    out->reloc_kind = m->reloc_kind;
-    out->target_sec = m->target_sec;
-    out->symbol = m->symbol;
-    out->value = m->addend;
-    return 1;
-}
-#endif
-
+#if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 1 || DAS_NATIVE_STAGE == 3 || DAS_NATIVE_STAGE == 4 || DAS_NATIVE_STAGE == 5
 static void expr_error(struct expr_state *st, const char *msg)
 {
     if (!st->failed && !st->c->eval_silent)
@@ -4203,9 +4770,11 @@ static das_word_t expr_signed_div(das_word_t a, das_word_t b, int remainder)
     }
     return q;
 }
+#endif /* native stage */
 
 static struct expr_value parse_expr_or(struct expr_state *st);
 
+#if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 1 || DAS_NATIVE_STAGE == 3 || DAS_NATIVE_STAGE == 4 || DAS_NATIVE_STAGE == 5
 static void expr_set_local(struct expr_value *v, int sec)
 {
     v->reloc_kind = DAS_OBJ_RELOC_LOCAL_RH18;
@@ -4219,43 +4788,33 @@ static void expr_set_symbol(struct expr_value *v, unsigned int symbol)
     v->target_sec = DAS_SEC_ABS;
     v->symbol = symbol;
 }
+#endif /* native stage */
 
 /* Relocations cancel only if their underlying link-time base is the same.
  * DOBJ1 cannot encode the difference between two independent EXTERNs or
  * between symbols in separately relocated sections.  The dot pseudo-symbol
  * has the section containing the current output address.
  */
-static int expr_reloc_section(struct expr_state *st, int sec)
-{
-    if (sec >= DAS_SEC_TEXT && sec <= DAS_SEC_BSS)
-        return sec;
-    if (sec != -1)
-        return sec;
-    if (st->dot < text_total(st->c))
-        return DAS_SEC_TEXT;
-    if (st->dot < text_total(st->c) + st->c->loc[DAS_SEC_DATA])
-        return DAS_SEC_DATA;
-    return DAS_SEC_BSS;
-}
-
-static int expr_same_reloc_base(struct expr_state *st,
-                                struct expr_value a, struct expr_value b)
+#if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 1 || DAS_NATIVE_STAGE == 3 || DAS_NATIVE_STAGE == 4 || DAS_NATIVE_STAGE == 5
+static int expr_same_reloc_base(struct expr_value a, struct expr_value b)
 {
     if (a.reloc_kind != b.reloc_kind)
         return 0;
-    if (a.reloc_kind == DAS_OBJ_RELOC_SYMBOL_RH18)
+    if (a.reloc_kind == DAS_OBJ_RELOC_SYMBOL_RH18 ||
+        a.reloc_kind == DAS_EXPR_RELOC_FWD)
         return a.symbol != 0U && a.symbol == b.symbol;
     if (a.reloc_kind == DAS_OBJ_RELOC_LOCAL_RH18)
-        return expr_reloc_section(st, a.target_sec) ==
-            expr_reloc_section(st, b.target_sec);
+        return a.target_sec == b.target_sec;
     return 0;
 }
+#endif /* native stage */
 
 /* Addition and subtraction share the same relocation algebra on host and
  * native DAS. A result with zero relocation is absolute only when two
  * exact bases cancel, not merely because their relocation counts cancel.
  * Carry metadata for the sole surviving base; reject all other cases.
  */
+#if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 1 || DAS_NATIVE_STAGE == 3 || DAS_NATIVE_STAGE == 4 || DAS_NATIVE_STAGE == 5
 static int expr_addsub(struct expr_state *st, struct expr_value *a,
                        struct expr_value b, int subtract)
 {
@@ -4267,7 +4826,8 @@ static int expr_addsub(struct expr_state *st, struct expr_value *a,
             expr_error(st, "unsupported relocation expression");
             return -1;
         }
-        if (st->c->object_mode && !expr_same_reloc_base(st, *a, b)) {
+        if ((st->c->object_mode || a->reloc_kind == DAS_EXPR_RELOC_FWD ||
+             b.reloc_kind == DAS_EXPR_RELOC_FWD) && !expr_same_reloc_base(*a, b)) {
             expr_error(st, "unsupported difference of separately relocated symbols");
             return -1;
         }
@@ -4288,23 +4848,6 @@ static int expr_addsub(struct expr_state *st, struct expr_value *a,
     return 0;
 }
 
-static unsigned int set_snapshot_generation(const char *name)
-{
-    const char *p;
-    unsigned long value;
-    char *end;
-
-    if (!pref_i(name, "%$DAS$S", 7))
-        return 0U;
-    p = name + 7;
-    if (*p < '0' || *p > '9')
-        return 0U;
-    value = strtoul(p, &end, 10);
-    if (*end != 0 || value == 0UL || value > (unsigned long)DAS_HALF_MASK)
-        return 0U;
-    return (unsigned int)value;
-}
-
 static int resolve_set_symbol(struct asmctx *c, struct sym *sym)
 {
     struct sym snapshot;
@@ -4316,24 +4859,35 @@ static int resolve_set_symbol(struct asmctx *c, struct sym *sym)
     *sym = snapshot;
     return 1;
 }
+#endif /* native stage */
 
 /* Share symbol resolution between numeric local labels and ordinary names.
  * A missing numeric local label may only reference an existing object
  * symbol; an ordinary external name may create a new object symbol.
  * Keeping one resolver reduces both native phase images.
  */
+#if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 1 || DAS_NATIVE_STAGE == 3 || DAS_NATIVE_STAGE == 4 || DAS_NATIVE_STAGE == 5
 static struct expr_value expr_resolve_name(struct expr_state *st,
                                            const char *tok, int local_label)
 {
     struct expr_value out;
     struct sym sym;
-    unsigned int set_generation;
     unsigned int gi;
 
     out = expr_abs(DAS_W(0));
     if (!find_sym(st->c, tok, &sym)) {
         gi = 0U;
-        if (st->c->object_mode)
+        if (st->c->pass1_active) {
+            gi = forward_anchor(st->c, tok,
+                st->c->object_mode || st->c->eval_silent, local_label);
+            if (gi != 0U) {
+                out.rel = 1;
+                out.reloc_kind = DAS_EXPR_RELOC_FWD;
+                out.symbol = gi;
+                return out;
+            }
+        }
+        if (st->c->object_mode && !st->c->pass1_active)
             gi = local_label ? obj_global_find(st->c, tok) :
                                obj_global_add(st->c, tok);
         if (gi != 0U) {
@@ -4343,24 +4897,43 @@ static struct expr_value expr_resolve_name(struct expr_state *st,
         }
         goto undefined;
     }
-    set_generation = (sym.sec & DAS_SYM_KIND_MASK) == DAS_SYM_KIND_SET ?
-        (unsigned int)(sym.off & DAS_HALF_MASK) :
-        set_snapshot_generation(tok);
     if (!resolve_set_symbol(st->c, &sym))
         goto undefined;
-    if ((sym.sec & DAS_SYM_SEC_MASK) == DAS_SEC_REL)
+    if ((sym.sec & DAS_SYM_SEC_MASK) == DAS_SEC_FWD) {
+        gi = assignment_identity(st->c, sym.name, DAS_SEC_FWD);
+        if (!st->c->pass1_active || gi == 0U)
+            goto undefined;
         out.value = sym.off;
-    else
+        out.rel = 1;
+        out.reloc_kind = DAS_EXPR_RELOC_FWD;
+        out.symbol = gi;
+        return out;
+    }
+    if ((sym.sec & DAS_SYM_SEC_MASK) == DAS_SEC_DEFER)
+        goto undefined;
+    if ((sym.sec & DAS_SYM_SEC_MASK) == DAS_SEC_EXT) {
+        gi = assignment_identity(st->c, sym.name, DAS_SEC_EXT);
+        if (!st->c->object_mode || gi == 0U) {
+            expr_error(st, "missing external assignment identity");
+            return out;
+        }
+        out.value = sym.off;
+        out.rel = 1;
+        expr_set_symbol(&out, gi);
+        return out;
+    }
+    if ((sym.sec & DAS_SYM_SEC_MASK) == DAS_SEC_REL) {
+        if (st->c->object_mode) {
+            expr_error(st, "missing assignment section identity");
+            return out;
+        }
+        out.value = sym.off;
+    } else
         out.value = sec_base(st->c, sym.sec & DAS_SYM_SEC_MASK) + sym.off;
     out.value = das_mask36(out.value);
     out.rel = (sym.sec & DAS_SYM_SEC_MASK) != DAS_SEC_ABS;
-    if (out.rel) {
+    if (out.rel)
         expr_set_local(&out, sym.sec & DAS_SYM_SEC_MASK);
-#ifndef DAS_NATIVE
-        if (set_generation != 0U)
-            (void)set_reloc_apply(st->c, set_generation, &out);
-#endif
-    }
     return out;
 
 undefined:
@@ -4405,7 +4978,7 @@ static struct expr_value parse_expr_primary(struct expr_state *st)
     if (*st->p == '.') {
         out.value = st->dot;
         out.rel = 1;
-        expr_set_local(&out, -1);
+        expr_set_local(&out, st->c->eval_section);
         st->p++;
         return out;
     }
@@ -4470,6 +5043,7 @@ static struct expr_value parse_expr_unary(struct expr_state *st)
     }
     return parse_expr_primary(st);
 }
+#endif /* native stage */
 
 #ifdef DAS_NATIVE
 #define EXPR_OP_OR     1
@@ -4483,6 +5057,7 @@ static struct expr_value parse_expr_unary(struct expr_state *st)
 #define EXPR_OP_DIV    9
 #define EXPR_OP_REM   10
 
+#if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 1 || DAS_NATIVE_STAGE == 3 || DAS_NATIVE_STAGE == 4 || DAS_NATIVE_STAGE == 5
 static int expr_binary_op(char *p, int *op, int *prec, int *width)
 {
     *width = 1;
@@ -4560,6 +5135,7 @@ static struct expr_value parse_expr_or(struct expr_state *st)
 {
     return parse_expr_binary(st, 1);
 }
+#endif /* native stage */
 #else
 static struct expr_value parse_expr_mul(struct expr_state *st)
 {
@@ -4692,6 +5268,7 @@ static struct expr_value parse_expr_or(struct expr_state *st)
 
 #endif
 
+#if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 1 || DAS_NATIVE_STAGE == 3 || DAS_NATIVE_STAGE == 4 || DAS_NATIVE_STAGE == 5
 static int eval_expr_radix(struct asmctx *c, const char *in, unsigned int dot,
                            int default_base, das_word_t *val, int *reloc)
 {
@@ -4707,7 +5284,12 @@ static int eval_expr_radix(struct asmctx *c, const char *in, unsigned int dot,
     st.dot = dot;
     st.default_base = default_base;
     st.failed = 0;
+    c->eval_packed_rh = 0;
     if (!*st.p) {
+        c->eval_reloc_kind = 0;
+        c->eval_target_sec = DAS_SEC_ABS;
+        c->eval_symbol = 0U;
+        c->eval_addend = DAS_W(0);
         *val = DAS_W(0);
         *reloc = DAS_RELOC_NONE;
         return 0;
@@ -4726,7 +5308,7 @@ static int eval_expr_radix(struct asmctx *c, const char *in, unsigned int dot,
         return -1;
     *val = das_mask36(out.value);
     *reloc = out.rel == 1 ? DAS_RELOC_ADDR18 : DAS_RELOC_NONE;
-    if (c->object_mode && out.rel == 1) {
+    if (out.rel == 1) {
         c->eval_reloc_kind = out.reloc_kind;
         c->eval_target_sec = out.target_sec;
         c->eval_symbol = out.symbol;
@@ -4745,56 +5327,134 @@ static int eval_expr(struct asmctx *c, const char *in, unsigned int dot,
 {
     return eval_expr_radix(c, in, dot, 10, val, reloc);
 }
+#endif /* native stage */
 
+#if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 1 || DAS_NATIVE_STAGE == 3 || DAS_NATIVE_STAGE == 4
 static int eval_expr_octal(struct asmctx *c, const char *in, unsigned int dot,
                            das_word_t *val, int *reloc)
 {
     return eval_expr_radix(c, in, dot, 8, val, reloc);
 }
+#endif /* native stage */
+
+/* Skip names and quoted spans before interpreting structural punctuation.
+ * A slash is a delimiter only after a complete SIXBIT operator, not in
+ * an arithmetic expression. Ordinary quoted text is copied verbatim. */
+#if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 1 || DAS_NATIVE_STAGE == 3 || DAS_NATIVE_STAGE == 4 || DAS_NATIVE_STAGE == 5
+static char *lexical_span_end(char *p)
+{
+    char *q, *r;
+
+    if (*p == '\'' || *p == '"') {
+        q = text_delimiter_end(p);
+        return q ? q + 1 : p + strlen(p);
+    }
+    if (!isname((unsigned char)*p))
+        return p;
+    r = p;
+    if (text_head_key(&r) == DAS_OP6('S','I','X','B','I','T') &&
+        *r == '/') {
+        q = text_delimiter_end(r);
+        if (q)
+            return q + 1;
+    }
+    q = p + 1;
+    while (isname((unsigned char)*q))
+        q++;
+    return q;
+}
+#endif /* native stage */
+
+#if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 1 || DAS_NATIVE_STAGE == 3 || DAS_NATIVE_STAGE == 5
+static char *lexical_comment_end(char *p, int text)
+{
+    char *end;
+
+    if (text && *p) {
+        end = text_delimiter_end(p);
+        p = end ? end + 1 : p + strlen(p);
+    }
+    while (*p && *p != ';') {
+        end = lexical_span_end(p);
+        p = end != p ? end : p + 1;
+    }
+    return p;
+}
+#endif /* native stage */
+
+#if !defined(DAS_NATIVE_PHASE2_ONLY)
+/* Macro and iterator templates may have an unexpanded label. Find
+ * a leading label delimiter without interpreting its substitution
+ * syntax, then recognize a complete direct text directive. */
+#if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 5
+static const char *template_comment_end(const char *line)
+{
+    char *p, *q;
+    das_word_t key;
+
+    p = skipws((char *)line);
+    q = p;
+    while (*q && *q != ':' && *q != ';' &&
+           !isspace((unsigned char)*q))
+        q++;
+    q = skipws(q);
+    if (*q == ':')
+        p = skipws(q + 1);
+    q = p;
+    key = text_head_key(&q);
+    return lexical_comment_end(q,
+        key == DAS_OP5('A','S','C','I','I') ||
+        key == DAS_OP5('A','S','C','I','Z') ||
+        key == DAS_OP6('S','I','X','B','I','T'));
+}
+#endif /* native stage */
+#endif
+
+#if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 1 || DAS_NATIVE_STAGE == 3 || DAS_NATIVE_STAGE == 4 || DAS_NATIVE_STAGE == 5
+static char *long_field_end(char *p)
+{
+    char *next;
+    unsigned int paren;
+    unsigned int bracket;
+
+    paren = 0U;
+    bracket = 0U;
+    while (*p) {
+        next = lexical_span_end(p);
+        if (next != p) {
+            p = next;
+            continue;
+        }
+        if (*p == '(')
+            paren++;
+        else if (*p == ')') {
+            if (paren == 0U)
+                return 0;
+            paren--;
+        } else if (*p == '[')
+            bracket++;
+        else if (*p == ']') {
+            if (bracket == 0U)
+                return 0;
+            bracket--;
+        } else if (*p == ',' && paren == 0U && bracket == 0U)
+            return p;
+        p++;
+    }
+    if (paren != 0U || bracket != 0U)
+        return 0;
+    return p;
+}
+#endif /* native stage */
 
 #if !defined(DAS_NATIVE_PHASE1_ONLY)
+#if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 3 || DAS_NATIVE_STAGE == 4
 static int split2(char *s, char **a, char **b)
 {
     char *c;
-    int paren;
-    int bracket;
-    int quote;
 
-    paren = 0;
-    bracket = 0;
-    quote = 0;
-    for (c = s; *c != 0; c++) {
-        if (quote != 0) {
-            if (*c == quote)
-                quote = 0;
-            continue;
-        }
-        if (*c == '\'' || *c == '"') {
-            quote = (unsigned char)*c;
-            continue;
-        }
-        if (*c == '[') {
-            bracket++;
-            continue;
-        }
-        if (*c == ']') {
-            if (bracket > 0)
-                bracket--;
-            continue;
-        }
-        if (*c == '(') {
-            paren++;
-            continue;
-        }
-        if (*c == ')') {
-            if (paren > 0)
-                paren--;
-            continue;
-        }
-        if (*c == ',' && paren == 0 && bracket == 0)
-            break;
-    }
-    if (*c == 0)
+    c = long_field_end(s);
+    if (!c || !*c)
         return 0;
     *c++ = 0;
     *a = skipws(s);
@@ -4803,11 +5463,15 @@ static int split2(char *s, char **a, char **b)
     rtrim(*b);
     return 1;
 }
+#endif /* native stage */
+
 #endif
 #if !defined(DAS_NATIVE_PHASE1_ONLY)
+#if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 3 || DAS_NATIVE_STAGE == 4
 static int parse_index_suffix(char *s, int *xr)
 {
-    char *lp, *rp, *p;
+    char *lp, *rp;
+    const char *p;
     unsigned int value;
 
     rtrim(s);
@@ -4817,34 +5481,33 @@ static int parse_index_suffix(char *s, int *xr)
     lp = strrchr(s, '(');
     if (!lp || lp > rp)
         return 0;
-    p = skipws(lp + 1);
-    if (p == rp || *p < '0' || *p > '7')
-        return 0;
-    value = 0U;
-    while (p < rp && *p >= '0' && *p <= '7') {
-        value = (value << 3) | (unsigned int)(*p - '0');
-        p++;
-    }
-    p = skipws(p);
-    if (p != rp || value > 017U)
+    p = lp + 1;
+    if (!parse_octal_field(&p, &value, 017U) || p != rp)
         return 0;
     *lp = 0;
     rtrim(s);
     *xr = (int)value;
     return 1;
 }
+#endif /* native stage */
 
 #endif
 
+#if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 1 || DAS_NATIVE_STAGE == 3 || DAS_NATIVE_STAGE == 4
 static char *matching_rbracket(char *s)
 {
-    char *p;
+    char *p, *next;
     unsigned int depth;
 
     if (s == 0 || *s != '[')
         return 0;
     depth = 1U;
     for (p = s + 1; *p != 0; p++) {
+        next = lexical_span_end(p);
+        if (next != p) {
+            p = next - 1;
+            continue;
+        }
         if (*p == '[')
             depth++;
         else if (*p == ']') {
@@ -4855,21 +5518,100 @@ static char *matching_rbracket(char *s)
     }
     return 0;
 }
+#endif /* native stage */
 
 #if !defined(DAS_NATIVE_PHASE1_ONLY)
-static int parse_ea(struct asmctx *c, char *s, unsigned int dot, unsigned int *y, int *ind, int *xr, int *reloc) { das_word_t v; *ind = 0; *xr = 0; *reloc = 0; s = skipws(s); if (!*s) { *y = 0; return 0; } while (*s == '@') { *ind = 1; s++; } if (*s == '[') { char *rb = matching_rbracket(s); unsigned int litoff; unsigned int len; if (!rb) return -1; len = (unsigned int)char_distance(s + 1, rb); if (len >= DAS_MAX_LINE) len = DAS_MAX_LINE - 1U; { char canon[DAS_MAX_LINE]; int clen; clen = literal_canonicalize(c, s + 1, len, canon, sizeof(canon)); if (clen >= 0) { if (!lit_find_text(c, canon, (unsigned int)clen, &litoff) && !lit_find_text(c, s + 1, len, &litoff)) return -1; } else if (!lit_find_text(c, s + 1, len, &litoff)) return -1; } *y = text_total(c) - c->lit_store.image_words + litoff; *reloc = DAS_RELOC_ADDR18;
-    if (c->object_mode) {
-        c->eval_reloc_kind = DAS_OBJ_RELOC_LOCAL_RH18;
-        c->eval_target_sec = DAS_SEC_TEXT;
-        c->eval_symbol = 0U;
-        c->eval_addend = (das_word_t)*y;
+static int parse_point_word(struct asmctx *, char *, unsigned int,
+                            das_word_t *, int *);
+
+/* A direct DXR stores a resolved image-relative RH18, not a DOBJ
+ * section addend. Check explicit relocatable fields before masking.
+ * Absolute numeric fields and legacy packed full words keep their
+ * existing interpretation. Negative displacements use 18-bit wrap. */
+#if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 3 || DAS_NATIVE_STAGE == 4
+static int direct_rh18_valid(struct asmctx *c, das_word_t value, int reloc)
+{
+    if (!c->object_mode && reloc && !DAS_ADDEND18_OK(value)) {
+        fprintf(stderr, DAS_DIAG("das: DXR RH18 range\n",
+            "das: direct DXR relocatable address out of range\n"));
+        return 0;
     }
-    return 0; } if (pref_i(s, "POINT", 5) && isspace((unsigned char)s[5])) { char *c1, *c2; s = skipws(s + 5); c1 = strchr(s, ','); if (!c1) return -1; c2 = strchr(c1 + 1, ','); if (c2) *c2 = 0; return parse_ea(c, skipws(c1 + 1), dot, y, ind, xr, reloc); } (void)parse_index_suffix(s, xr); if (!*s) { *y = 0; *reloc = 0; return 0; } if (eval_expr_octal(c, s, dot, &v, reloc) != 0) return -1; *y = DAS_MASK18(v); return 0; }
+    return 1;
+}
+
+static int parse_ea(struct asmctx *c, char *s, unsigned int dot,
+                    unsigned int *y, int *ind, int *xr, int *reloc)
+{
+    das_word_t v;
+
+    c->eval_packed_rh = 0;
+    *ind = 0;
+    *xr = 0;
+    *reloc = 0;
+    s = skipws(s);
+    while (*s == '@') {
+        *ind = 1;
+        s = skipws(s + 1);
+    }
+    if (*s == '[') {
+        char *rb;
+        char *suffix;
+        unsigned int litoff, len;
+        char canon[DAS_MAX_LINE];
+        int clen;
+
+        rb = matching_rbracket(s);
+        if (!rb)
+            return -1;
+        suffix = skipws(rb + 1);
+        if (*suffix && (!parse_index_suffix(suffix, xr) || *suffix))
+            return -1;
+        len = (unsigned int)char_distance(s + 1, rb);
+        if (len >= DAS_MAX_LINE || len == 0U)
+            return -1;
+        clen = literal_canonicalize(c, s + 1, len, canon, sizeof(canon));
+        if ((clen < 0 || !lit_find_text(c, canon, (unsigned int)clen, &litoff))
+            && !lit_find_text(c, s + 1, len, &litoff))
+            return -1;
+        *y = text_total(c) - c->lit_store.image_words + litoff;
+        *reloc = DAS_RELOC_ADDR18;
+        if (c->object_mode) {
+            c->eval_reloc_kind = DAS_OBJ_RELOC_LOCAL_RH18;
+            c->eval_target_sec = DAS_SEC_TEXT;
+            c->eval_symbol = 0U;
+            c->eval_addend = (das_word_t)*y;
+        }
+        return 0;
+    }
+    /* Legacy POINT-as-EA spelling: validate all pointer fields, then
+     * use its address fields, not its position and size. */
+    if (pref_i(s, "POINT", 5) && isspace((unsigned char)s[5])) {
+        if (parse_point_word(c, skipws(s + 5), dot, &v, reloc))
+            return -1;
+        *ind |= (int)((v >> 22) & DAS_W(1));
+        *xr = (int)((v >> 18) & DAS_W(017));
+        *y = DAS_MASK18(v);
+        return 0;
+    }
+    (void)parse_index_suffix(s, xr);
+    if (!*s) {
+        *y = 0;
+        return 0;
+    }
+    if (eval_expr_octal(c, s, dot, &v, reloc) != 0 ||
+        !direct_rh18_valid(c, v, *reloc))
+        return -1;
+    *y = DAS_MASK18(v);
+    return 0;
+}
+#endif /* native stage */
+
 #endif
 
 /* A parenthesis after a complete field introduces a new BYTE width;
  * after an operator it belongs to the field's arithmetic expression.
  * Whitespace separates fields only outside expressions. */
+#if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 1 || DAS_NATIVE_STAGE == 3
 static int byte_expr_operator(int c)
 {
     return c != 0 && strchr("+-*/%&|^~!<>", c) != NULL;
@@ -4906,35 +5648,6 @@ static char *long_values(char *p)
     return p;
 }
 
-static char *long_field_end(char *p)
-{
-    unsigned int paren;
-    unsigned int bracket;
-
-    paren = 0U;
-    bracket = 0U;
-    while (*p) {
-        if (*p == '(')
-            paren++;
-        else if (*p == ')') {
-            if (paren == 0U)
-                return 0;
-            paren--;
-        } else if (*p == '[')
-            bracket++;
-        else if (*p == ']') {
-            if (bracket == 0U)
-                return 0;
-            bracket--;
-        } else if (*p == ',' && paren == 0U && bracket == 0U)
-            return p;
-        p++;
-    }
-    if (paren != 0U || bracket != 0U)
-        return 0;
-    return p;
-}
-
 static int long_word_count(char *arg)
 {
     char *p;
@@ -4955,6 +5668,7 @@ static int long_word_count(char *arg)
         p = end + 1;
     }
 }
+#endif /* native stage */
 
 static int eval_abs_u(struct asmctx *c, char *arg, unsigned int dot,
                       das_word_t limit, unsigned int *value);
@@ -4962,15 +5676,23 @@ static int eval_abs_u(struct asmctx *c, char *arg, unsigned int dot,
 /* Parse the parenthesized width used by the first and later BYTE
  * fields.  Both use exactly the same absolute 1..36-bit rule and must
  * restore the closing delimiter even when evaluation fails. */
+#if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 1 || DAS_NATIVE_STAGE == 3
 static int byte_paren_size(struct asmctx *c, char *p, unsigned int dot,
                            char **next, int *size)
 {
     char *end;
     char save;
-    unsigned int value;
+    unsigned int value, depth = 1U;
 
-    end = strchr(p + 1, ')');
-    if (end == 0)
+    end = p + 1;
+    while (*end) {
+        if (*end == '(')
+            depth++;
+        else if (*end == ')' && --depth == 0U)
+            break;
+        end++;
+    }
+    if (!*end)
         return -1;
     save = *end;
     *end = 0;
@@ -4982,7 +5704,7 @@ static int byte_paren_size(struct asmctx *c, char *p, unsigned int dot,
     *end = save;
     *size = (int)value;
     *next = skipws(end + 1);
-    return 0;
+    return **next ? 0 : -1;
 }
 
 static int byte_begin(struct asmctx *c, char *p, unsigned int dot,
@@ -5017,19 +5739,24 @@ static int byte_begin(struct asmctx *c, char *p, unsigned int dot,
     }
     *end = save;
     *size = (int)value;
-    p = skipws(end);
-    if (*p == ',')
-        p++;
-    *next = p;
-    return 0;
+    *next = skipws(end);
+    return **next ? 0 : -1;
 }
+#endif /* native stage */
 
+/* Both passes accept one comma or whitespace between fields.
+ * A missing value (including a trailing width) is not zero padding. */
+#if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 1 || DAS_NATIVE_STAGE == 3
 static int byte_size_prefix(struct asmctx *c, char **next, unsigned int dot,
                             int *size)
 {
     char *p;
 
     p = skipws(*next);
+    if (*p == ',')
+        p = skipws(p + 1);
+    if (!*p || *p == ',')
+        return -1;
     if (*p != '(') {
         *next = p;
         return 0;
@@ -5037,22 +5764,21 @@ static int byte_size_prefix(struct asmctx *c, char **next, unsigned int dot,
     return byte_paren_size(c, p, dot, next, size);
 }
 
-static int byte_word_count(struct asmctx *c, char *arg, unsigned int dot) {
+static int byte_word_count(struct asmctx *c, char *arg, unsigned int dot)
+{
     char *p, *e;
     int size, used = 0, words = 0;
     if (byte_begin(c, arg, dot, &p, &size) != 0) return -1;
     while (*skipws(p)) {
-        p = skipws(p);
-        if (*p == ',') { p++; continue; }
         if (byte_size_prefix(c, &p, dot + (unsigned int)words, &size) != 0) return -1;
         e = byte_field_end(p);
-        if (e == p) break;
+        if (e == p) return -1;
         if (used + size > 36) { words++; used = 0; }
         used += size;
         if (used == 36) { words++; used = 0; }
         p = e;
     }
-    if (used || words == 0) words++;
+    if (used) words++;
     return words;
 }
 static int delimited_text_len(char *p, int *len) {
@@ -5060,15 +5786,17 @@ static int delimited_text_len(char *p, int *len) {
     p = skipws(p);
     if (!*p) return -1;
     a = p + 1;
-    b = strrchr(a, *p);
-    if (!b) return -1;
+    b = text_delimiter_end(p);
+    if (!b || *skipws(b + 1)) return -1;
     *len = (int)char_distance(a, b);
     return 0;
 }
+#endif /* native stage */
 /* The parsed operand starts after the directive mnemonic.  Count the
  * identical delimiter grammar for ASCII, ASCIZ and SIXBIT once, without
  * repeating the token classifier's keyword recognition.  Division by
  * each fixed packing width keeps the native KCC implementation small. */
+#if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 1 || DAS_NATIVE_STAGE == 3
 static int text_word_count(char *p, int sixbit, int zterm) {
     int len;
     if (delimited_text_len(p, &len) != 0) return -1;
@@ -5076,6 +5804,8 @@ static int text_word_count(char *p, int sixbit, int zterm) {
     if (len <= 0) return 1;
     return sixbit ? (len + 5) / 6 : (len + 4) / 5;
 }
+#endif /* native stage */
+#if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 1 || DAS_NATIVE_STAGE == 3 || DAS_NATIVE_STAGE == 4
 static int eval_abs_u(struct asmctx *c, char *arg, unsigned int dot,
                       das_word_t limit, unsigned int *value)
 {
@@ -5087,7 +5817,9 @@ static int eval_abs_u(struct asmctx *c, char *arg, unsigned int dot,
     *value = (unsigned int)v;
     return 0;
 }
+#endif /* native stage */
 
+#if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 1 || DAS_NATIVE_STAGE == 3
 static int align_word_padding(struct asmctx *c, char *arg, unsigned int dot,
                               unsigned int loc, unsigned int *padding)
 {
@@ -5186,24 +5918,37 @@ static int parsed_word_count(struct asmctx *c, struct das_parsed_line *line,
     }
     return 1;
 }
+#endif /* native stage */
 #if !defined(DAS_NATIVE_PHASE2_ONLY)
-static void scan_literals(struct asmctx *c, const char *p)
+#if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 1
+static void scan_literals(struct asmctx *c, struct das_parsed_line *parsed)
 {
-    const char *q;
+    char *q, *r;
 
-    q = p;
-    while ((q = strchr(q, '[')) != 0) {
-        char *r;
-
-        r = matching_rbracket((char *)q);
-        if (r == 0)
-            return;
-        add_lit_text(c, q + 1, char_distance(q + 1, r));
-        /* Advance one character so nested literals are recorded too. */
+    /* Text directives cannot reference literal-pool entries. */
+    if (parsed->token >= DAS_TOK_ASCII && parsed->token <= DAS_TOK_SIXBIT)
+        return;
+    q = parsed->stmt;
+    while (*q) {
+        r = lexical_span_end(q);
+        if (r != q) {
+            q = r;
+            continue;
+        }
+        if (*q == '[') {
+            r = matching_rbracket(q);
+            if (!r)
+                return;
+            add_lit_text(c, q + 1, char_distance(q + 1, r));
+        }
+        /* Continue inside real literals to record nested entries. */
         q++;
     }
 }
+#endif /* native stage */
+
 #endif
+#if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 1 || DAS_NATIVE_STAGE == 3
 static int psect_to_sec(char *q, int cursec) {
     q = skipws(q);
     if (*q == '"') q++;
@@ -5213,6 +5958,8 @@ static int psect_to_sec(char *q, int cursec) {
     if (pref_i(q,"BSS",3)) return DAS_SEC_BSS;
     return cursec;
 }
+#endif /* native stage */
+#if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 1 || DAS_NATIVE_STAGE == 3 || DAS_NATIVE_STAGE == 5
 static int parse_line_head(struct asmctx *c, char *line,
                            struct das_parsed_line *parsed)
 {
@@ -5228,7 +5975,7 @@ static int parse_line_head(struct asmctx *c, char *line,
     parsed->rest = 0;
     parsed->key[0] = 0;
     parsed->token = DAS_TOK_OTHER;
-#if !defined(DAS_NATIVE_PHASE1_ONLY) || DAS_ENABLE_OPTIMIZER
+#if DAS_ENABLE_OPTIMIZER
     parsed->mnemonic = 0;
     parsed->operand_ac = 0U;
     parsed->operand_reg = 0U;
@@ -5240,22 +5987,21 @@ static int parse_line_head(struct asmctx *c, char *line,
     parsed->operand_integer_negative = 0;
 #endif
     parsed->was_pseudo = 0;
-    p = strchr(line, ';');
-    if (p != 0)
-        *p = 0;
-    rtrim(line);
     p = skipws(line);
-    if (*p == 0)
+    if (*p == 0 || *p == ';')
         return 0;
-    colon = strchr(p, ':');
-    if (colon != 0) {
+    colon = p;
+    while (isname((unsigned char)*colon))
+        colon++;
+    colon = skipws(colon);
+    if (*colon == ':') {
         n = char_distance(p, colon);
         while (n != 0U && isspace((unsigned char)p[n - 1U]))
             n--;
         parsed->label = p;
         parsed->label_len = n;
         p = skipws(colon + 1);
-        if (*p == 0)
+        if (*p == 0 || *p == ';')
             return 1;
     }
     parsed->stmt = p;
@@ -5265,7 +6011,7 @@ static int parse_line_head(struct asmctx *c, char *line,
         q++;
     }
     i = 0U;
-    while (q[i] != 0 && !isspace((unsigned char)q[i]) &&
+    while (q[i] != 0 && q[i] != ';' && !isspace((unsigned char)q[i]) &&
            i < DAS_MAX_NAME) {
         parsed->key[i] = q[i];
         i++;
@@ -5273,19 +6019,25 @@ static int parse_line_head(struct asmctx *c, char *line,
     parsed->key[i] = 0;
     parsed->rest = skipws(q + i);
     parsed->token = classify_token(c, parsed->key);
-#if !defined(DAS_NATIVE_PHASE1_ONLY) || DAS_ENABLE_OPTIMIZER
+    *lexical_comment_end(parsed->rest,
+        parsed->token >= DAS_TOK_ASCII && parsed->token <= DAS_TOK_SIXBIT) = 0;
+    rtrim(p);
+    /* The original rest pointer may have pointed into trimmed space. */
+    parsed->rest = skipws(p + i + parsed->was_pseudo);
+
+#if DAS_ENABLE_OPTIMIZER
     if (parsed->token == DAS_TOK_OTHER) {
         const char *op;
 
         parsed->mnemonic = sixbit_mn(parsed->key);
         op = parsed->rest;
-        if (opt_octal_ac(&op, &parsed->operand_ac) && *op == ',') {
+        if (parse_octal_field(&op, &parsed->operand_ac, 017U) && *op == ',') {
             const char *rhs;
 
             parsed->has_operand_ac = 1;
             parsed->operand = skipws((char *)op + 1);
             rhs = parsed->operand;
-            if (opt_octal_ac(&rhs, &parsed->operand_reg) && *rhs == 0)
+            if (parse_octal_field(&rhs, &parsed->operand_reg, 017U) && *rhs == 0)
                 parsed->operand_is_reg = 1;
             {
                 char *ip;
@@ -5306,7 +6058,9 @@ static int parse_line_head(struct asmctx *c, char *line,
     c->parser_classifications++;
     return 1;
 }
+#endif /* native stage */
 #if !defined(DAS_NATIVE_PHASE2_ONLY)
+#if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 1
 static int cond_active(const struct das_cond_state *cond)
 {
     das_word_t bit;
@@ -5449,6 +6203,7 @@ static int conditional_line(struct asmctx *c, char *line,
 fail:
     return 1;
 }
+#endif /* native stage */
 #endif
 
 #if DAS_ENABLE_OPTIMIZER
@@ -5473,7 +6228,8 @@ static void opt_reset(struct asmctx *c)
 }
 #endif
 
-static int opt_octal_ac(const char **pp, unsigned int *ac)
+#if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 3 || DAS_NATIVE_STAGE == 4
+static int parse_octal_field(const char **pp, unsigned int *ac, unsigned int limit)
 {
     const char *p;
     unsigned int v;
@@ -5487,7 +6243,7 @@ static int opt_octal_ac(const char **pp, unsigned int *ac)
     while (*p >= '0' && *p <= '7') {
         any = 1;
         v = (v << 3) + (unsigned int)(*p - '0');
-        if (v > 017U)
+        if (v > limit)
             return 0;
         p++;
     }
@@ -5499,6 +6255,7 @@ static int opt_octal_ac(const char **pp, unsigned int *ac)
     *ac = v;
     return 1;
 }
+#endif /* native stage */
 
 #if DAS_ENABLE_OPTIMIZER
 static int opt_reg_pair(struct das_parsed_line *parsed, das_word_t *mn,
@@ -5520,7 +6277,12 @@ static int opt_ac_integer(struct das_parsed_line *parsed, das_word_t *mn,
         !parsed->operand_is_integer)
         return 0;
     *ac = parsed->operand_ac;
-    *value = parsed->operand_integer;
+    /* Immediate instructions consume the encoded Y field, not the
+     * source magnitude.  Apply the unary sign and the same 18-bit mask
+     * as parse_ea.  Signed shift-count consumers use the separate
+     * opt_ac_signed_integer interface. */
+    *value = DAS_MASK18(parsed->operand_integer_negative
+        ? DAS_W(0) - parsed->operand_integer : parsed->operand_integer);
     *mn = parsed->mnemonic;
     return 1;
 }
@@ -5928,8 +6690,11 @@ static int opt_instruction_may_skip(struct das_parsed_line *parsed)
     return op_index_may_skip(index);
 #else
     op = lookup_op_mn(parsed->mnemonic, 0);
-    if (op < 0)
-        return 0;
+    if (op < 0) {
+        /* BLKI/BLKO and CONSZ/CONSO may skip; keep the other I/O
+         * operations conservative as well. */
+        return lookup_io(parsed->key) >= 0;
+    }
     if ((op >= 0301 && op <= 0307) ||
         (op >= 0311 && op <= 0317) ||
         (op >= 0331 && op <= 0337) ||
@@ -5963,6 +6728,38 @@ static void opt_begin_line(struct asmctx *c,
      * address-stable region: every instruction word through the next label
      * can be entered directly and may not participate in cross-word folds.
      */
+    /* A data directive may deliberately encode an executable skip or
+     * XCT.  Its final bits may depend on symbols resolved in pass 2;
+     * both passes must use the same conservative barrier.  Do not
+     * consume any pending skip on a zero-width directive. */
+    if (das_optimize && parsed->stmt != 0) {
+        switch (parsed->token) {
+        case DAS_TOK_WORD:
+        case DAS_TOK_EXP:
+        case DAS_TOK_LONG:
+        case DAS_TOK_BYTE:
+        case DAS_TOK_ASCII:
+        case DAS_TOK_ASCIZ:
+        case DAS_TOK_SIXBIT:
+        case DAS_TOK_POINT:
+        case DAS_TOK_GIW:
+        case DAS_TOK_OWGBP:
+            opt_reset(c);
+            guarded |= DAS_OPT_GUARD_NEXT;
+            break;
+        case DAS_TOK_OTHER:
+            if (looks_octal_token(parsed->key) ||
+                looks_symbolic_data_expr(parsed)) {
+                opt_reset(c);
+                c->opt_current_may_be_skipped = guarded;
+                c->opt_skip_next = guarded | DAS_OPT_GUARD_NEXT;
+                return;
+            }
+            break;
+        default:
+            break;
+        }
+    }
     if (parsed->stmt == 0 || parsed->token != DAS_TOK_OTHER) {
         c->opt_current_may_be_skipped = 0U;
         c->opt_skip_next = guarded;
@@ -6516,6 +7313,7 @@ static int opt_drop_line(struct asmctx *c, struct das_parsed_line *parsed)
 #define opt_reset(c) ((void)(c))
 #endif
 
+#if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 5
 static int assignment_args(char *rest, char *name, size_t namesz,
                            char **expr)
 {
@@ -6546,12 +7344,14 @@ static int assignment_args(char *rest, char *name, size_t namesz,
         return -1;
     return 0;
 }
+#endif /* native stage */
 
 /* In an object, retain a local assignment's actual section and its
  * section-relative value. A flattened image address (DAS_SEC_REL) is
  * not a valid exported DOBJ definition, and a .set symbol itself holds
  * a snapshot serial, not the assigned value.
  */
+#if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 5
 static int assignment_section(struct asmctx *c, int reloc,
                               das_word_t *value)
 {
@@ -6559,16 +7359,44 @@ static int assignment_section(struct asmctx *c, int reloc,
 
     if (!reloc)
         return DAS_SEC_ABS;
+    if (c->eval_reloc_kind == DAS_EXPR_RELOC_FWD)
+        return DAS_SEC_FWD;
+    if (c->object_mode && c->eval_reloc_kind == DAS_OBJ_RELOC_SYMBOL_RH18)
+        return DAS_SEC_EXT;
     sec = c->eval_target_sec;
-    if (c->object_mode && c->eval_reloc_kind == DAS_OBJ_RELOC_LOCAL_RH18 &&
+    if (c->eval_reloc_kind == DAS_OBJ_RELOC_LOCAL_RH18 &&
         sec >= DAS_SEC_TEXT && sec <= DAS_SEC_BSS) {
         *value = das_mask36(*value - (das_word_t)sec_base(c, sec));
         return sec;
     }
     return DAS_SEC_REL;
 }
+#endif /* native stage */
 
 #if !defined(DAS_NATIVE_PHASE1_ONLY)
+#ifdef DAS_NATIVE_STAGE
+struct das_cold_define_assignment_v1 {
+    struct asmctx *c;
+    struct das_parsed_line *parsed;
+    unsigned int dot;
+};
+#endif
+#if defined(DAS_NATIVE_STAGE) && (DAS_NATIVE_STAGE == 3)
+#if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 3
+static int define_assignment(struct asmctx *c,
+                             struct das_parsed_line *parsed,
+                             unsigned int dot)
+{
+    struct das_cold_define_assignment_v1 a;
+
+    a.c = c;
+    a.parsed = parsed;
+    a.dot = dot;
+    return das_cold_call_v1(12U, &a);
+}
+#endif /* native stage */
+#else
+#if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 5
 static int define_assignment(struct asmctx *c,
                              struct das_parsed_line *parsed,
                              unsigned int dot)
@@ -6601,8 +7429,18 @@ static int define_assignment(struct asmctx *c,
 
         oldkind = oldsym.sec & DAS_SYM_KIND_MASK;
         if (kind == DAS_SYM_KIND_EQU) {
+            /* Pass 1 already rejects duplicate definitions. Only an
+             * explicitly deferred definition may be completed here. */
+            if (oldkind == DAS_SYM_KIND_EQU &&
+                ((oldsym.sec & DAS_SYM_SEC_MASK) == DAS_SEC_DEFER ||
+                 (oldsym.sec & DAS_SYM_SEC_MASK) == DAS_SEC_FWD)) {
+                assignment_define_value(c, name, sec, kind, value);
+                return 0;
+            }
             if (oldkind == DAS_SYM_KIND_EQU && oldsym.sec == (sec | kind) &&
-                oldsym.off == value)
+                oldsym.off == value &&
+                (sec != DAS_SEC_EXT ||
+                 assignment_identity(c, name, DAS_SEC_EXT) == c->eval_symbol))
                 return 0;
             fprintf(stderr, DAS_DIAG("das: dup assignment\n",
                 "das: symbol cannot be redefined by .equ: %s\n"), name);
@@ -6616,19 +7454,18 @@ static int define_assignment(struct asmctx *c,
     }
     if (kind == DAS_SYM_KIND_SET) {
         set_snapshot_define(c, generation, sec, value);
-#ifndef DAS_NATIVE
-        if (set_reloc_store(c, generation) != 0)
-            die("cannot retain .set relocation metadata");
-#endif
         add_sym(c, name, DAS_SEC_ABS | DAS_SYM_KIND_SET,
             (das_word_t)generation);
     } else {
-        add_sym(c, name, sec | kind, value);
+        assignment_define_value(c, name, sec, kind, value);
     }
     return 0;
 }
+#endif /* native stage */
+#endif
 #endif
 
+#if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 1 || DAS_NATIVE_STAGE == 3
 static int common_args(char *rest, char *name, size_t namesz,
                        unsigned int *words)
 {
@@ -6666,8 +7503,32 @@ static int common_args(char *rest, char *name, size_t namesz,
     *words = (unsigned int)((units + 3UL) / 4UL);
     return 0;
 }
+#endif /* native stage */
 
 #if !defined(DAS_NATIVE_PHASE2_ONLY)
+#ifdef DAS_NATIVE_STAGE
+struct das_cold_pass1_assignment_v1 {
+    struct asmctx *c;
+    struct das_parsed_line *parsed;
+    unsigned int dot;
+};
+#endif
+#if defined(DAS_NATIVE_STAGE) && (DAS_NATIVE_STAGE == 1)
+#if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 1
+static int pass1_assignment(struct asmctx *c,
+                            struct das_parsed_line *parsed,
+                            unsigned int dot)
+{
+    struct das_cold_pass1_assignment_v1 a;
+
+    a.c = c;
+    a.parsed = parsed;
+    a.dot = dot;
+    return das_cold_call_v1(11U, &a);
+}
+#endif /* native stage */
+#else
+#if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 5
 static int pass1_assignment(struct asmctx *c,
                             struct das_parsed_line *parsed,
                             unsigned int dot)
@@ -6708,26 +7569,114 @@ static int pass1_assignment(struct asmctx *c,
     c->eval_silent = 1;
     if (eval_expr(c, expr, dot, &value, &reloc) != 0) {
         c->eval_silent = 0;
-        if (kind == DAS_SYM_KIND_SET)
+        if (kind == DAS_SYM_KIND_SET) {
+            set_snapshot_define(c, generation, DAS_SEC_DEFER, DAS_W(0));
             add_sym(c, name, DAS_SEC_ABS | DAS_SYM_KIND_SET,
                 (das_word_t)generation);
+        } else
+            assignment_define_value(c, name, DAS_SEC_DEFER, kind, DAS_W(0));
+        c->forward_records++;
         return 0;
     }
     c->eval_silent = 0;
     sec = assignment_section(c, reloc, &value);
     if (kind == DAS_SYM_KIND_SET) {
         set_snapshot_define(c, generation, sec, value);
-#ifndef DAS_NATIVE
-        if (set_reloc_store(c, generation) != 0)
-            die("cannot retain .set relocation metadata");
-#endif
         add_sym(c, name, DAS_SEC_ABS | DAS_SYM_KIND_SET,
             (das_word_t)generation);
     } else {
-        add_sym(c, name, sec | kind, value);
+        assignment_define_value(c, name, sec, kind, value);
     }
     return 0;
 }
+#endif /* native stage */
+#endif
+
+/* Resolve simple forward EQU/SET snapshots before entry calculation and
+ * phase export. Expressions which could not reduce to a single base are
+ * evaluated at their source directive in pass 2. A later SET has no
+ * value at the original assignment's source position. */
+#if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 2
+static int resolve_forward_assignments(struct asmctx *c)
+{
+    das_word_t record[DAS_SYM_RECORD_WORDS];
+    struct sym alias, current, anchor;
+    unsigned int i, limit, ref, hops;
+    das_word_t value;
+    int sec;
+
+    limit = c->sym_store.records;
+    c->pass1_active = 0;
+    if (c->forward_records == 0U)
+        return 0;
+    for (i = 1U; i <= limit; i++) {
+        if (wordfile_read(&c->sym_store.spill,
+                (i - 1U) * DAS_SYM_RECORD_WORDS, record,
+                DAS_SYM_RECORD_WORDS) != 0)
+            return 1;
+        if (((record[2] >> 18U) & DAS_W(037)) !=
+                (DAS_SEC_FWD | DAS_SYM_KIND_EQU))
+            continue;
+        sym_record_unpack(record, &alias);
+        if (record[1] != sym_hash(alias.name) ||
+            !find_sym(c, alias.name, &current) ||
+            current.sec != alias.sec)
+            continue;
+        value = current.off;
+        ref = assignment_identity(c, current.name, DAS_SEC_FWD);
+        hops = 0U;
+        sec = DAS_SEC_DEFER;
+        while (ref != 0U && ref <= limit) {
+            if (++hops > limit) {
+                fprintf(stderr, DAS_DIAG("das: cyclic assignment\n",
+                    "das: cyclic forward assignment %s\n"), alias.name);
+                return 1;
+            }
+            if (wordfile_read(&c->sym_store.spill,
+                    (ref - 1U) * DAS_SYM_RECORD_WORDS, record,
+                    DAS_SYM_RECORD_WORDS) != 0)
+                return 1;
+            sym_record_unpack(record, &anchor);
+            if ((anchor.sec != (DAS_SEC_FWD | DAS_SYM_KIND_VIS) &&
+                 anchor.sec != (DAS_SEC_DEFER | DAS_SYM_KIND_VIS)) ||
+                anchor.off != (das_word_t)ref ||
+                record[1] != forward_anchor_hash(anchor.name))
+                return 1;
+            if (!find_sym(c, anchor.name, &current)) {
+                if (c->object_mode) {
+                    /* Numeric local labels cannot create imports. */
+                    c->eval_symbol = anchor.sec == (DAS_SEC_DEFER |
+                        DAS_SYM_KIND_VIS) ? obj_global_find(c, anchor.name) :
+                        obj_global_add(c, anchor.name);
+                    if (c->eval_symbol != 0U)
+                        sec = DAS_SEC_EXT;
+                }
+                break;
+            }
+            if ((current.sec & DAS_SYM_KIND_MASK) == DAS_SYM_KIND_SET)
+                break;
+            sec = current.sec & DAS_SYM_SEC_MASK;
+            if (sec == DAS_SEC_DEFER)
+                break;
+            value = das_mask36(value + current.off);
+            if (sec == DAS_SEC_FWD) {
+                ref = assignment_identity(c, current.name, DAS_SEC_FWD);
+                sec = DAS_SEC_DEFER;
+                continue;
+            }
+            if (sec == DAS_SEC_EXT) {
+                c->eval_symbol = assignment_identity(c, current.name, sec);
+                if (c->eval_symbol == 0U)
+                    return 1;
+            }
+            break;
+        }
+        if (sec != DAS_SEC_DEFER)
+            assignment_define_value(c, alias.name, sec, DAS_SYM_KIND_EQU, value);
+    }
+    return 0;
+}
+#endif /* native stage */
 
 #ifndef DAS_NATIVE
 /* Integer ABI is object metadata, never a text/data word.  Source replay
@@ -6747,6 +7696,7 @@ static int set_integer_abi(struct asmctx *c, const char *arg)
 }
 #endif
 
+#if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 1
 static int pass1_line(struct asmctx *c, char *line, int *sec)
 {
     struct das_parsed_line parsed;
@@ -6754,6 +7704,7 @@ static int pass1_line(struct asmctx *c, char *line, int *sec)
     size_t n;
     int nwords;
 
+    c->eval_section = *sec;
     if (parse_line_head(c, line, &parsed) == 0)
         return 0;
     /* Reject before optimizer decisions or symbol insertion. Never alias
@@ -7063,9 +8014,9 @@ static int pass1_line(struct asmctx *c, char *line, int *sec)
         unsigned int opt_value;
 
         if (!opt_move_literal_immediate(&parsed, &opt_ac, &opt_value))
-            scan_literals(c, parsed.stmt);
+            scan_literals(c, &parsed);
 #else
-        scan_literals(c, parsed.stmt);
+        scan_literals(c, &parsed);
 #endif
     }
     nwords = parsed_word_count(c, &parsed,
@@ -7080,8 +8031,10 @@ static int pass1_line(struct asmctx *c, char *line, int *sec)
 #endif
     return 0;
 }
+#endif /* native stage */
 #endif
 #if !defined(DAS_NATIVE_PHASE1_ONLY)
+#if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 3 || DAS_NATIVE_STAGE == 4
 static int parse_point_position(struct asmctx *c, char *expr,
                                 unsigned int dot, int *pos)
 {
@@ -7103,24 +8056,15 @@ static int parse_point_position(struct asmctx *c, char *expr,
 static int parse_point_word(struct asmctx *c, char *q, unsigned int dot,
                             das_word_t *w, int *reloc)
 {
-    char *a, *b, *d, *c1, *c2;
+    char *a, *b, *d;
     unsigned int size;
     int pos;
     unsigned int yy;
     int r, ind, xr;
 
-    c1 = strchr(q, ',');
-    if (!c1) return -1;
-    *c1++ = 0;
-    a = skipws(q);
-    b = skipws(c1);
-    rtrim(a);
-    c2 = strchr(b, ',');
-    if (c2) {
-        *c2++ = 0;
-        d = skipws(c2);
-        rtrim(b);
-        rtrim(d);
+    if (!split2(q, &a, &b))
+        return -1;
+    if (split2(b, &b, &d)) {
         if (!*d || parse_point_position(c, d, dot, &pos) != 0)
             return -1;
     } else {
@@ -7136,10 +8080,12 @@ static int parse_point_word(struct asmctx *c, char *q, unsigned int dot,
     *reloc = r;
     return 0;
 }
+#endif /* native stage */
 /* Global addresses occupy the low 30 bits of a word, not an RH18.
  * DXR and the resident assembler have no global relocation format.
  * Absolute global words need no relocation; symbolic ones require DOBJ2.
  */
+#if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 3 || DAS_NATIVE_STAGE == 4
 static int global_address(struct asmctx *c, das_word_t y, int reloc)
 {
     if (das_strict_base || (!reloc && y > DAS_ADDR30_MASK)) {
@@ -7243,8 +8189,10 @@ static int parse_exind_word(struct asmctx *c, char *q, unsigned int dot,
     *reloc = r3;
     return 0;
 }
+#endif /* native stage */
 /* All 26 architectural selectors are contiguous, including the five
  * before-first-byte selectors. Preserve the selector verbatim. */
+#if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 3 || DAS_NATIVE_STAGE == 4
 static int parse_owgbp_word(struct asmctx *c, char *q, unsigned int dot,
                              das_word_t *w, int *reloc)
 {
@@ -7269,6 +8217,7 @@ static int parse_owgbp_word(struct asmctx *c, char *q, unsigned int dot,
     *w |= sel << 30;
     return 0;
 }
+#endif /* native stage */
 #ifndef DAS_NATIVE
 /* Software-tagged global address, not a hardware byte pointer.  Keep
  * the six-bit tag independent of the signed ADDR30 relocation addend.
@@ -7300,11 +8249,12 @@ static int parse_gaddr_word(struct asmctx *c, char *q, unsigned int dot,
     return 0;
 }
 #endif
+#if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 2 || DAS_NATIVE_STAGE == 3 || DAS_NATIVE_STAGE == 4
 static int write_words_host(FILE *f, const das_word_t *words,
                             unsigned int count)
 {
 #ifdef DAS_NATIVE
-#if defined(DAS_NATIVE_PHASE2_ONLY)
+#if !defined(DAS_NATIVE_PHASE1_ONLY)
     /* The output stream and scratch wordfiles share the same native
      * partial-write contract, including short writes and errors. */
     return wordfile_transfer(f, (das_word_t *)words, count, 1);
@@ -7350,7 +8300,9 @@ static int write_words_host(FILE *f, const das_word_t *words,
     return 0;
 #endif
 }
+#endif /* native stage */
 
+#if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 3 || DAS_NATIVE_STAGE == 4
 static int output_seek_raw(struct das_output *out, unsigned int pos)
 {
     long off;
@@ -7367,8 +8319,10 @@ static int output_seek_raw(struct das_output *out, unsigned int pos)
     out->word_pos = pos;
     return 0;
 }
+#endif /* native stage */
 
 #ifdef DAS_NATIVE
+#if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 3 || DAS_NATIVE_STAGE == 4
 static int output_flush(struct das_output *out)
 {
     if (out->buffer_count == 0U)
@@ -7397,8 +8351,10 @@ static int output_queue(struct das_output *out, unsigned int pos,
     out->buffer[out->buffer_count++] = word & DAS_WORD_MASK;
     return 0;
 }
+#endif /* native stage */
 #endif
 
+#if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 3 || DAS_NATIVE_STAGE == 4
 static void output_object_location(struct das_output *out, unsigned int off,
                                    int *loc_sec, unsigned int *loc_off)
 {
@@ -7413,6 +8369,7 @@ static void output_object_location(struct das_output *out, unsigned int off,
         *loc_off = off - text_total(c);
     }
 }
+#endif /* native stage */
 
 #ifndef DAS_NATIVE
 static int obj_reloc_at_output(struct das_output *out,
@@ -7495,6 +8452,16 @@ static int obj_reloc_same_output(struct das_output *out,
 }
 #endif
 
+/* A legacy full data word may deliberately pack metadata in its LH.
+ * This interpretation is not valid for an explicit EA or LH/RH operand. */
+#if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 3 || DAS_NATIVE_STAGE == 4
+static das_word_t packed_rh_addend(struct asmctx *c, das_word_t addend)
+{
+    if (c->eval_packed_rh && !DAS_ADDEND18_OK(addend))
+        return (das_word_t)DAS_MASK18(addend);
+    return addend;
+}
+
 static int output_object_relocate_word(struct das_output *out,
                                        unsigned int off,
                                        das_word_t *word, int reloc)
@@ -7504,7 +8471,6 @@ static int output_object_relocate_word(struct das_output *out,
     unsigned int loc_off;
     int target_sec;
     das_word_t addend;
-    unsigned int addr;
     int had_lh_reloc;
     int had_rh_reloc;
 
@@ -7525,8 +8491,6 @@ static int output_object_relocate_word(struct das_output *out,
     if (c->eval_reloc_kind == DAS_OBJ_RELOC_LOCAL_ADDR30 ||
         c->eval_reloc_kind == DAS_OBJ_RELOC_SYMBOL_ADDR30) {
         if (c->eval_reloc_kind == DAS_OBJ_RELOC_LOCAL_ADDR30) {
-            if (target_sec == -1)
-                target_sec = loc_sec; /* Dot, not its displaced value. */
             if (target_sec < DAS_SEC_TEXT || target_sec > DAS_SEC_BSS)
                 return -1;
             addend = das_mask36(addend - sec_base(c, target_sec));
@@ -7557,17 +8521,8 @@ static int output_object_relocate_word(struct das_output *out,
         laddend = c->eval_lh_addend;
         lsymbol = c->eval_lh_symbol;
         if (c->eval_lh_reloc_kind == DAS_OBJ_RELOC_LOCAL_RH18) {
-            unsigned int laddr;
-
-            laddr = DAS_MASK18(laddend);
-            if (ltarget < DAS_SEC_TEXT || ltarget > DAS_SEC_BSS) {
-                if (laddr < text_total(c))
-                    ltarget = DAS_SEC_TEXT;
-                else if (laddr < text_total(c) + c->loc[DAS_SEC_DATA])
-                    ltarget = DAS_SEC_DATA;
-                else
-                    ltarget = DAS_SEC_BSS;
-            }
+            if (ltarget < DAS_SEC_TEXT || ltarget > DAS_SEC_BSS)
+                return -1;
             laddend = das_mask36(laddend -
                 (das_word_t)sec_base(c, ltarget));
         }
@@ -7578,24 +8533,18 @@ static int output_object_relocate_word(struct das_output *out,
         c->eval_lh_reloc_kind = 0;
     }
     if (c->eval_reloc_kind == DAS_OBJ_RELOC_LOCAL_RH18) {
-        addr = DAS_MASK18(addend);
-        if (target_sec < DAS_SEC_TEXT || target_sec > DAS_SEC_BSS) {
-            if (addr < text_total(c))
-                target_sec = DAS_SEC_TEXT;
-            else if (addr < text_total(c) + c->loc[DAS_SEC_DATA])
-                target_sec = DAS_SEC_DATA;
-            else
-                target_sec = DAS_SEC_BSS;
-        }
+        if (target_sec < DAS_SEC_TEXT || target_sec > DAS_SEC_BSS)
+            return -1;
         addend = das_mask36(addend - (das_word_t)sec_base(c, target_sec));
         if (obj_reloc_add(c, loc_sec, loc_off,
-                DAS_OBJ_RELOC_LOCAL_RH18, target_sec, 0U, addend) != 0)
+                DAS_OBJ_RELOC_LOCAL_RH18, target_sec, 0U,
+                packed_rh_addend(c, addend)) != 0)
             return -1;
         had_rh_reloc = 1;
     } else if (c->eval_reloc_kind == DAS_OBJ_RELOC_SYMBOL_RH18) {
         if (obj_reloc_add(c, loc_sec, loc_off,
                 DAS_OBJ_RELOC_SYMBOL_RH18, DAS_SEC_ABS,
-                c->eval_symbol, addend) != 0)
+                c->eval_symbol, packed_rh_addend(c, addend)) != 0)
             return -1;
         had_rh_reloc = 1;
     } else if (!had_lh_reloc) {
@@ -7607,6 +8556,7 @@ static int output_object_relocate_word(struct das_output *out,
         *word &= ~((das_word_t)DAS_HALF_MASK);
     return 0;
 }
+#endif /* native stage */
 
 #if DAS_ENABLE_OPTIMIZER
 #ifdef DAS_NATIVE
@@ -7636,6 +8586,7 @@ static int output_reloc_same(struct das_output *out,
 #endif
 #endif
 
+#if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 3 || DAS_NATIVE_STAGE == 4
 static int output_emit(struct das_output *out, unsigned int off,
                        das_word_t word, int reloc)
 {
@@ -7659,7 +8610,7 @@ static int output_emit(struct das_output *out, unsigned int off,
     out->word_pos++;
 #endif
     if (reloc) {
-#if defined(DAS_NATIVE) && defined(DAS_NATIVE_PHASE2_ONLY)
+#if defined(DAS_NATIVE) && !defined(DAS_NATIVE_PHASE1_ONLY)
         if (!out->object_mode) {
             unsigned int index;
             das_word_t bits;
@@ -7680,6 +8631,7 @@ static int output_emit(struct das_output *out, unsigned int off,
     }
     return 0;
 }
+#endif /* native stage */
 
 #if DAS_ENABLE_OPTIMIZER
 static int output_read_word(struct das_output *out, unsigned int off,
@@ -7806,6 +8758,7 @@ static int output_reopcode(struct das_output *out, unsigned int off,
 }
 #endif
 
+#if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 3
 static int output_emit_zeros(struct das_output *out, unsigned int off,
                              unsigned int count)
 {
@@ -7817,12 +8770,14 @@ static int output_emit_zeros(struct das_output *out, unsigned int off,
     }
     return 0;
 }
+#endif /* native stage */
 
 
 #if defined(DAS_NATIVE) && !defined(DAS_NATIVE_PHASE1_ONLY)
 /* DOBJ1 native output uses the same five-word format as host DAS.  Symbol
  * definitions are streamed in stable global-index order from symbol spill,
  * followed by relocation triples from the separate relocation scratch. */
+#if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 4
 static das_word_t native_obj_magic(int extended)
 {
     const char *text = extended == 2 ? "DOBJ3 " : "DOBJ1 ";
@@ -7835,7 +8790,9 @@ static das_word_t native_obj_magic(int extended)
             (das_word_t)(((unsigned int)text[i] - 040U) & 077U);
     return word & DAS_WORD_MASK;
 }
+#endif /* native stage */
 
+#if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 2
 static int output_begin_object(struct das_output *out, FILE *file,
                                struct asmctx *c, unsigned int image_words)
 {
@@ -7854,7 +8811,9 @@ static int output_begin_object(struct das_output *out, FILE *file,
     out->word_pos = 5U;
     return 0;
 }
+#endif /* native stage */
 
+#if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 4
 static int output_finish_object(struct das_output *out)
 {
     struct asmctx *c;
@@ -7895,7 +8854,7 @@ static int output_finish_object(struct das_output *out)
             return -1;
         if (find_sym(c, marker.name, &definition)) {
             if (!resolve_set_symbol(c, &definition) ||
-                (definition.sec & DAS_SYM_SEC_MASK) == DAS_SEC_REL) {
+                (definition.sec & DAS_SYM_SEC_MASK) >= DAS_SEC_REL) {
                 fprintf(stderr, DAS_DIAG("das: bad export\n",
                     "das: cannot export unresolved assignment %s\n"), marker.name);
                 return -1;
@@ -7965,6 +8924,7 @@ static int output_finish_object(struct das_output *out)
         return -1;
     return fflush(out->file) == 0 ? 0 : -1;
 }
+#endif /* native stage */
 #endif
 
 #if !defined(DAS_NATIVE) && !defined(DAS_PHASE2_PROGRAM)
@@ -8062,7 +9022,7 @@ static int output_finish_object(struct das_output *out)
 
         if (find_sym(c, c->obj_globals[i].name, &sym)) {
             if (!resolve_set_symbol(c, &sym) ||
-                (sym.sec & DAS_SYM_SEC_MASK) == DAS_SEC_REL) {
+                (sym.sec & DAS_SYM_SEC_MASK) >= DAS_SEC_REL) {
                 fprintf(stderr, DAS_DIAG("das: bad export\n",
                     "das: cannot export unresolved assignment %s\n"),
                     c->obj_globals[i].name);
@@ -8121,6 +9081,7 @@ static int output_finish_object(struct das_output *out)
 }
 #endif
 
+#if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 2
 static int output_begin(struct das_output *out, FILE *file,
                         unsigned int entry, unsigned int image_words,
                         unsigned int bss_words,
@@ -8147,8 +9108,10 @@ static int output_begin(struct das_output *out, FILE *file,
     out->word_pos = 2U;
     return 0;
 }
+#endif /* native stage */
 
-#if defined(DAS_NATIVE) && defined(DAS_NATIVE_PHASE2_ONLY)
+#if defined(DAS_NATIVE) && !defined(DAS_NATIVE_PHASE1_ONLY)
+#if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 2
 static int output_begin_reloc_spill(struct das_output *out,
                                     struct das_wordfile *wf)
 {
@@ -8171,8 +9134,10 @@ static int output_begin_reloc_spill(struct das_output *out,
     }
     return 0;
 }
+#endif /* native stage */
 #endif
 
+#if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 4
 static int output_finish(struct das_output *out)
 {
 #ifdef DAS_NATIVE
@@ -8181,7 +9146,7 @@ static int output_finish(struct das_output *out)
 #endif
     if (output_seek_raw(out, 2U + out->image_words) != 0)
         return -1;
-#if defined(DAS_NATIVE) && defined(DAS_NATIVE_PHASE2_ONLY)
+#if defined(DAS_NATIVE) && !defined(DAS_NATIVE_PHASE1_ONLY)
     {
         unsigned int pos;
 
@@ -8208,6 +9173,8 @@ static int output_finish(struct das_output *out)
     out->word_pos += out->relmap_words;
     return fflush(out->file) == 0 ? 0 : -1;
 }
+#endif /* native stage */
+#if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 3
 static int emit_byte_directive(struct asmctx *c, char *p, unsigned int dot,
                                struct das_output *out,
                                unsigned int maxwords)
@@ -8224,11 +9191,9 @@ static int emit_byte_directive(struct asmctx *c, char *p, unsigned int dot,
     word = DAS_W(0);
     if (byte_begin(c, p, dot, &q, &size) != 0) return -1;
     while (*skipws(q)) {
-        q = skipws(q);
-        if (*q == ',') { q++; continue; }
         if (byte_size_prefix(c, &q, dot + wi, &size) != 0) return -1;
         e = byte_field_end(q);
-        if (e == q) break;
+        if (e == q) return -1;
         /* Preserve the delimiter: an adjacent (width) belongs to the
          * next field, not to the current expression. */
         save = *e;
@@ -8262,17 +9227,19 @@ static int emit_byte_directive(struct asmctx *c, char *p, unsigned int dot,
         }
         q = e;
     }
-    if (used || wi == 0U) {
+    if (used) {
         if (wi >= maxwords || output_emit(out, dot + wi, word, 0) != 0)
             return -1;
     }
     return 0;
 }
+#endif /* native stage */
 /* Pack SIXBIT and seven-bit text directly into complete output words.
  * A full-width SIXBIT word has six characters; a seven-bit text word
  * has five characters and one unused low bit.  The caller's pass-1
  * count already includes the minimum word and ASCIZ terminator.
  */
+#if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 3
 static int emit_text_directive(char *p, unsigned int dot,
                                struct das_output *out,
                                unsigned int maxwords, unsigned int bits)
@@ -8321,35 +9288,73 @@ static int emit_text_directive(char *p, unsigned int dot,
     }
     return 0;
 }
-static int parse_instruction_word(struct asmctx *c, char *p, unsigned int dot, das_word_t *w, int *reloc, int allow_empty) {
+#endif /* native stage */
+/* Keep the strict DAIMOS profile at the shared mnemonic encoder.
+ * Named instructions inside .WORD and literals use the same policy.
+ * Raw numeric words are data and are intentionally not decoded here.
+ * Early JRST has independent AC control bits; later named subfunctions
+ * with the same encoding do not denote the same operation. */
+#if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 3 || DAS_NATIVE_STAGE == 4
+static int parse_instruction_word(struct asmctx *c, char *p,
+                                  unsigned int dot, das_word_t *w,
+                                  int *reloc, int allow_empty)
+{
     char mnem[32], *q, *rest, *a, *b;
-    int i = 0, op, ind, xr, rel;
+    int i = 0, op, ind, xr, rel, nonbase;
     int limit = 31;
     unsigned int ac = 0, y;
+    const char *field;
+
     q = skipws(p);
-    if (!isname0((unsigned char)*q)) return 0;
-    /* Drop the optional pseudo-op dot while copying the mnemonic,
-     * retaining the original 31-character input truncation boundary. */
-    if (*q == '.') { q++; limit--; }
+    if (!isname0((unsigned char)*q))
+        return 0;
+    if (*q == '.') {
+        q++;
+        limit--;
+    }
     while (*q && !isspace((unsigned char)*q)) {
-        if (i < limit) mnem[i++] = *q;
+        if (i < limit)
+            mnem[i++] = *q;
         q++;
     }
     mnem[i] = 0;
     rest = skipws(q);
-    if (!*rest && !allow_empty) return 0;
-    op = lookup_op(mnem, 0);
+    if (!*rest && !allow_empty)
+        return 0;
+    op = lookup_op(mnem, &nonbase);
     if (op < 0) {
         unsigned int alias_op;
+
         if (lookup_fixed_ac_alias(mnem, &alias_op, &ac)) {
             op = (int)alias_op;
+            /* JRSTF and JEN are early control-bit combinations.
+             * PORTAL and the extended JRST names are later semantics.
+             * JFCL aliases are valid early; paging aliases are not. */
+            nonbase = op != 0255 &&
+                !(op == 0254 && (ac == 02U || ac == 012U));
             b = rest;
         } else {
-            int iofn = lookup_io(mnem);
-            if (iofn < 0) return 0;
-            if (!split2(rest, &a, &b)) { a = (char *)"0"; b = rest; }
-            if (parse_ea(c, b, dot, &y, &ind, &xr, &rel)) return -1;
-            *w = das_enc_io(parse_octal_u(a), (unsigned int)iofn, ind, xr, y);
+            int iofn;
+
+            iofn = lookup_io(mnem);
+            if (iofn < 0)
+                return 0;
+            if (das_strict_base && !das_kernel_mode) {
+                fprintf(stderr, DAS_DIAG("das: I/O needs kernel mode: %s\n",
+                    "das: I/O opcode requires -K in strict DAIMOS V1 mode: %s\n"),
+                    mnem);
+                return -1;
+            }
+            if (!split2(rest, &a, &b)) {
+                a = (char *)"0";
+                b = rest;
+            }
+            field = a;
+            if (!parse_octal_field(&field, &ac, 0774U) || *field || (ac & 3U))
+                return -1;
+            if (parse_ea(c, b, dot, &y, &ind, &xr, &rel))
+                return -1;
+            *w = das_enc_io(ac, (unsigned int)iofn, ind, xr, y);
             *reloc = rel;
             return 1;
         }
@@ -8358,17 +9363,35 @@ static int parse_instruction_word(struct asmctx *c, char *p, unsigned int dot, d
             ac = 04U;
             b = rest;
         } else {
-            if (!split2(rest, &a, &b)) { a = (char *)"0"; b = rest; }
-            ac = parse_octal_u(a);
+            if (!split2(rest, &a, &b)) {
+                a = (char *)"0";
+                b = rest;
+            }
+            field = a;
+            if (!parse_octal_field(&field, &ac, 017U) || *field)
+                return -1;
         }
+        /* Require canonical IBP/XCT forms in the base profile: later
+         * CPUs interpret their nonzero AC fields differently. */
+        if ((op == 0133 || op == 0256) && (ac & 017U) != 0U)
+            nonbase = 1;
     }
-    if (parse_ea(c, b, dot, &y, &ind, &xr, &rel)) return -1;
+    if (das_strict_base && nonbase) {
+        fprintf(stderr, DAS_DIAG("das: non-base opcode: %s\n",
+            "das: non-base opcode rejected in strict DAIMOS V1 mode: %s\n"),
+            mnem);
+        return -1;
+    }
+    if (parse_ea(c, b, dot, &y, &ind, &xr, &rel))
+        return -1;
     *w = das_enc_mem((unsigned int)op, ac, ind, xr, y);
     *reloc = rel;
     return 1;
 }
+#endif /* native stage */
 /* Explicit WORD36 is integer arithmetic, never an effective address.
  * Keep the local section anchor separate from the modular addend. */
+#if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 3 || DAS_NATIVE_STAGE == 4
 static int parse_word36(struct asmctx *c, char *q, unsigned int dot,
                         das_word_t *w, int *reloc, int radix)
 {
@@ -8389,8 +9412,6 @@ static int parse_word36(struct asmctx *c, char *q, unsigned int dot,
     index = c->eval_symbol;
     if (r && kind == DAS_OBJ_RELOC_LOCAL_RH18) {
         das_word_t off;
-        if (sec == -1)
-            sec = dot < text_total(c) ? DAS_SEC_TEXT : DAS_SEC_DATA;
         if (sec < DAS_SEC_TEXT || sec > DAS_SEC_BSS)
             return -1;
         off = das_mask36(anchor - sec_base(c, sec));
@@ -8420,9 +9441,11 @@ static int parse_word36(struct asmctx *c, char *q, unsigned int dot,
     c->eval_addend = addend;
     return 0;
 }
+#endif /* native stage */
 
 static int parse_data_word_radix(struct asmctx *, char *, unsigned int,
                                  das_word_t *, int *, int);
+#if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 3 || DAS_NATIVE_STAGE == 4
 static int
 parse_data_word_radix(struct asmctx *c, char *p, unsigned int dot,
                       das_word_t *w, int *reloc, int default_base)
@@ -8431,36 +9454,44 @@ parse_data_word_radix(struct asmctx *c, char *p, unsigned int dot,
     char *d;
     int ir;
 
-    q = skipws(p);
+    /* A leading dot belongs to a directive name only in the
+     * operator path. Keep the original expression (dot or numeric
+     * local label) intact if no operator is recognized. */
+    p = skipws(p);
+    q = p;
     if (*q == '.')
         q++;
-    if (pref_i(q, "SIXBIT", 6)) {
+    if ((pref_i(q, "WORD", 4) && isspace((unsigned char)q[4])))
+        p = q = skipws(q + 4);
+    else if ((pref_i(q, "EXP", 3) && isspace((unsigned char)q[3])))
+        p = q = skipws(q + 3);
+    else if ((pref_i(q, "LONG", 4) && isspace((unsigned char)q[4])))
+        p = q = skipws(q + 4);
+    if (*q == '.' && pref_i(q + 1, "SIXBIT", 6) &&
+        isspace((unsigned char)q[7]))
+        q++;
+    if ((pref_i(q, "SIXBIT", 6) && isspace((unsigned char)q[6]))) {
         char *a;
         char *b;
 
-        a = strchr(q, '/');
-        if (!a)
+        a = skipws(q + 6);
+        if (*a != '/')
             return -1;
-        b = strrchr(a + 1, '/');
-        if (b)
-            *b = 0;
+        b = strchr(a + 1, '/');
+        if (!b || *skipws(b + 1) || char_distance(a + 1, b) > 6U)
+            return -1;
+        *b = 0;
         *w = sixbit_ascii(a + 1);
         *reloc = 0;
         return 0;
     }
-    if (pref_i(q, "WORD", 4))
-        q = skipws(q + 4);
-    else if (pref_i(q, "EXP", 3))
-        q = skipws(q + 3);
-    else if (pref_i(q, "LONG", 4))
-        q = skipws(q + 4);
-    if (pref_i(q, "POINT", 5))
+    if ((pref_i(q, "POINT", 5) && isspace((unsigned char)q[5])))
         return parse_point_word(c, skipws(q + 5), dot, w, reloc);
-    if (pref_i(q, "GIW", 3))
+    if ((pref_i(q, "GIW", 3) && isspace((unsigned char)q[3])))
         return parse_giw_word(c, skipws(q + 3), dot, w, reloc);
-    if (pref_i(q, "OWGBP", 5))
+    if ((pref_i(q, "OWGBP", 5) && isspace((unsigned char)q[5])))
         return parse_owgbp_word(c, skipws(q + 5), dot, w, reloc);
-    if (pref_i(q, "%EXIND", 6))
+    if ((pref_i(q, "%EXIND", 6) && (q[6] == '(' || isspace((unsigned char)q[6]))))
         return parse_exind_word(c, skipws(q + 6), dot, w, reloc);
     if (pref_i(q, "%WORD36", 7) &&
         (q[7] == '(' || isspace((unsigned char)q[7])))
@@ -8469,9 +9500,10 @@ parse_data_word_radix(struct asmctx *c, char *p, unsigned int dot,
     if (pref_i(q, "%GADDR", 6) && (q[6] == '(' || isspace((unsigned char)q[6])))
         return parse_gaddr_word(c, q + 6, dot, w, reloc);
 #endif
-    ir = parse_instruction_word(c, q, dot, w, reloc, 0);
+    ir = parse_instruction_word(c, p, dot, w, reloc, 0);
     if (ir)
         return ir < 0 ? -1 : 0;
+    q = p;
     d = strstr(q, ",,");
     if (d != 0) {
         das_word_t lh;
@@ -8497,7 +9529,8 @@ parse_data_word_radix(struct asmctx *c, char *p, unsigned int dot,
             lsy = c->eval_symbol;
             la = c->eval_addend;
         }
-        if (eval_expr_radix(c, d, dot, default_base, &rh, &r2))
+        if (eval_expr_radix(c, d, dot, default_base, &rh, &r2) ||
+            !direct_rh18_valid(c, rh, r2))
             return -1;
         if (r1 && !c->object_mode) {
             fprintf(stderr, DAS_DIAG("das: left relocation\n",
@@ -8515,6 +9548,7 @@ parse_data_word_radix(struct asmctx *c, char *p, unsigned int dot,
     if (eval_expr_radix(c, q, dot, default_base, w, reloc))
         return -1;
     if (*reloc) {
+        c->eval_packed_rh = 1;
         /* DOBJ1 full expressions are RH18 relocations.  Strip only a
          * sign-extension introduced by a negative RH18 addend.  A genuine
          * left-half constant (for example GCC byte-pointer metadata) belongs
@@ -8532,7 +9566,9 @@ parse_data_word_radix(struct asmctx *c, char *p, unsigned int dot,
     }
     return 0;
 }
+#endif /* native stage */
 
+#if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 3
 static int
 parse_data_word(struct asmctx *c, char *p, unsigned int dot,
                 das_word_t *w, int *reloc)
@@ -8582,7 +9618,6 @@ static int pass2_stmt(struct asmctx *c, int sec, unsigned int off,
 {
     char *a;
     char *b;
-    int op;
     unsigned int dot;
 
     dot = sec_base(c, sec) + off;
@@ -8660,52 +9695,37 @@ static int pass2_stmt(struct asmctx *c, int sec, unsigned int off,
         return output_emit(out, dot, w, rel);
     }
     {
-        int nonbase;
-
-        op = lookup_op(parsed->key, &nonbase);
-        if (op >= 0 && das_strict_base && nonbase) {
-            fprintf(stderr, DAS_DIAG("das: non-base opcode: %s\n", "das: non-base opcode rejected in strict DAIMOS V1 mode: %s\n"), parsed->key);
-            return -1;
-        }
-    }
-    if (op < 0) {
-        unsigned int alias_op;
-        unsigned int alias_ac;
-        int iofn;
-
-        if (!lookup_fixed_ac_alias(parsed->key, &alias_op, &alias_ac)) {
-            iofn = lookup_io(parsed->key);
-            if (iofn < 0) {
-                if (parsed->was_pseudo)
-                    fprintf(stderr, DAS_DIAG("das: bad pseudo\n", "das: unsupported pseudo-op .%s\n"), parsed->key);
-                else
-                    fprintf(stderr, DAS_DIAG("das: bad op\n", "das: unknown op %s\n"), parsed->key);
-                return -1;
-            }
-            if (das_strict_base && !das_kernel_mode) {
-                fprintf(stderr, DAS_DIAG("das: I/O needs kernel mode: %s\n", "das: I/O opcode requires -k in strict DAIMOS V1 mode: %s\n"), parsed->key);
-                return -1;
-            }
-        }
-    }
-    {
         das_word_t w;
         int rel;
 
         /* Reuse exactly the same instruction encoder as .word and literals.
          * Standalone instructions may omit their final operand; a .word
          * expression must still distinguish a lone symbol from a mnemonic. */
-        if (parse_instruction_word(c, parsed->stmt, dot, &w, &rel, 1) <= 0)
+        int ir;
+
+        ir = parse_instruction_word(c, parsed->stmt, dot, &w, &rel, 1);
+        if (ir == 0) {
+            if (parsed->was_pseudo)
+                fprintf(stderr, DAS_DIAG("das: bad pseudo\n",
+                    "das: unsupported pseudo-op .%s\n"), parsed->key);
+            else
+                fprintf(stderr, DAS_DIAG("das: bad op\n",
+                    "das: unknown op %s\n"), parsed->key);
+        }
+        if (ir <= 0)
             return -1;
         return output_emit(out, dot, w, rel);
     }
 }
+#endif /* native stage */
+#if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 4
 static int fill_literals(struct asmctx *c, struct das_output *out)
 {
     unsigned int i;
     unsigned int base;
     unsigned int image_off;
 
+    c->eval_section = DAS_SEC_TEXT;
     base = text_total(c) - c->lit_store.image_words;
     image_off = 0U;
     lit_stream_reset(c);
@@ -8715,21 +9735,16 @@ static int fill_literals(struct asmctx *c, struct das_output *out)
         int r;
         unsigned int dot;
         unsigned int lw;
+        char *comma;
 
         if (lit_read_next(c, tmp, sizeof(tmp)) != 0) {
             fprintf(stderr, DAS_DIAG("das: lit read\n", "das: cannot read literal %u\n"), i);
             return -1;
         }
-        lw = literal_image_words(tmp, (unsigned int)strlen(tmp));
+        comma = literal_pair_separator(tmp, (unsigned int)strlen(tmp));
+        lw = comma ? 2U : 1U;
         dot = base + image_off;
-        if (lw == 2U) {
-            char *comma;
-
-            comma = strchr(tmp, ',');
-            if (comma == 0) {
-                fprintf(stderr, DAS_DIAG("das: bad lit\n", "das: malformed literal %u: %s\n"), i, tmp);
-                return -1;
-            }
+        if (comma) {
             *comma = 0;
             if (parse_data_word_radix(c, tmp, dot, &w, &r, 8) ||
                 output_emit(out, dot, w, r) != 0) {
@@ -8757,10 +9772,12 @@ static int fill_literals(struct asmctx *c, struct das_output *out)
     }
     return 0;
 }
+#endif /* native stage */
 
 #endif
 
 #if !defined(DAS_NATIVE_PHASE2_ONLY)
+#if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 1
 static int parse_include_line(char *line, char *name, size_t namesz) { char *p, *q, *e; p = strchr(line, ';'); if (p) *p = 0; rtrim(line); p = skipws(line); if (*p == '.') p++; if (!pref_i(p, "INCLUDE", 7)) return 0; p = skipws(p + 7); if (*p != '\"') return -1; q = p + 1; e = strchr(q, '\"'); if (!e) return -1; *e = 0; strcopy(name, q, namesz); return 1; }
 static void dirname_of(const char *path, char *out, size_t outsz) { const char *s = strrchr(path, '/'); size_t n; if (!s) { strcopy(out, ".", outsz); return; } n = char_distance(path, s); if (n >= outsz) n = outsz - 1; memcpy(out, path, n); out[n] = 0; }
 static void join_path(const char *dir, const char *name, char *out, size_t outsz)
@@ -8780,6 +9797,8 @@ static void join_path(const char *dir, const char *name, char *out, size_t outsz
     out[dlen] = '/';
     memcpy(out + dlen + 1U, name, nlen + 1U);
 }
+#endif /* native stage */
+#if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 5
 static int rept_structure_kind(struct asmctx *c, char *line)
 {
     struct das_parsed_line parsed;
@@ -8793,7 +9812,9 @@ static int rept_structure_kind(struct asmctx *c, char *line)
         return 2;
     return 0;
 }
+#endif /* native stage */
 
+#if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 1
 static int rept_count_line(struct asmctx *c, char *line, unsigned int dot,
                            unsigned int *count, int *kind)
 {
@@ -8860,7 +9881,9 @@ static int rept_count_line(struct asmctx *c, char *line, unsigned int dot,
     *count = (unsigned int)value;
     return 0;
 }
+#endif /* native stage */
 
+#if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 5
 static int rept_store_append_line(struct asmctx *c, const char *line)
 {
     unsigned int len;
@@ -8884,7 +9907,9 @@ static int rept_store_append_line(struct asmctx *c, const char *line)
         pack_text_words(record + 1U, words, line, len);
     return wordfile_append(&c->rept_spill, record, 1U + words);
 }
+#endif /* native stage */
 
+#if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 1 || DAS_NATIVE_STAGE == 5
 static int rept_store_read_line(struct asmctx *c, unsigned int pos,
                                 unsigned int limit, char *line,
                                 unsigned int *next)
@@ -8920,7 +9945,34 @@ static int rept_store_read_line(struct asmctx *c, unsigned int pos,
     *next = pos + 1U + words;
     return 0;
 }
+#endif /* native stage */
 
+
+
+#ifdef DAS_NATIVE_STAGE
+struct das_cold_iter_store_spec_v1 {
+    struct asmctx *c;
+    char *line;
+    unsigned int *name_pos;
+    unsigned int *values_pos;
+};
+#endif
+#if defined(DAS_NATIVE_STAGE) && DAS_NATIVE_STAGE == 1
+#if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 1
+static int iter_store_spec(struct asmctx *c, char *line,
+                           unsigned int *name_pos,
+                           unsigned int *values_pos)
+{
+    struct das_cold_iter_store_spec_v1 a;
+    a.c = c;
+    a.line = line;
+    a.name_pos = name_pos;
+    a.values_pos = values_pos;
+    return das_cold_call_v1(0U, &a);
+}
+#endif /* native stage */
+#else
+#if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 5
 static int iter_store_spec(struct asmctx *c, char *line,
                            unsigned int *name_pos,
                            unsigned int *values_pos)
@@ -8991,7 +10043,10 @@ static int iter_store_spec(struct asmctx *c, char *line,
     *end = saved;
     return 0;
 }
+#endif /* native stage */
+#endif
 
+#if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 5
 static int iter_store_value_slice(struct asmctx *c, char *line,
                                   char *first, char *last,
                                   unsigned int *value_pos)
@@ -9017,7 +10072,34 @@ static int iter_store_value_slice(struct asmctx *c, char *line,
     *last = saved;
     return 0;
 }
+#endif /* native stage */
 
+#ifdef DAS_NATIVE_STAGE
+struct das_cold_iter_irp_next_v1 {
+    struct asmctx *c;
+    unsigned int values_pos;
+    unsigned int *cursor;
+    unsigned int *started;
+    unsigned int *value_pos;
+};
+#endif
+#if defined(DAS_NATIVE_STAGE) && DAS_NATIVE_STAGE == 1
+#if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 1
+static int iter_irp_next(struct asmctx *c, unsigned int values_pos,
+                         unsigned int *cursor, unsigned int *started,
+                         unsigned int *value_pos)
+{
+    struct das_cold_iter_irp_next_v1 a;
+    a.c = c;
+    a.values_pos = values_pos;
+    a.cursor = cursor;
+    a.started = started;
+    a.value_pos = value_pos;
+    return das_cold_call_v1(1U, &a);
+}
+#endif /* native stage */
+#else
+#if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 5
 static int iter_irp_next(struct asmctx *c, unsigned int values_pos,
                          unsigned int *cursor, unsigned int *started,
                          unsigned int *value_pos)
@@ -9119,7 +10201,37 @@ static int iter_irp_next(struct asmctx *c, unsigned int values_pos,
 fail:
     return -1;
 }
+#endif /* native stage */
+#endif
 
+#ifdef DAS_NATIVE_STAGE
+struct das_cold_iter_irpc_next_v1 {
+    struct asmctx *c;
+    unsigned int values_pos;
+    unsigned int *cursor;
+    unsigned int *started;
+    unsigned int *quote;
+    unsigned int *value_pos;
+};
+#endif
+#if defined(DAS_NATIVE_STAGE) && DAS_NATIVE_STAGE == 1
+#if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 1
+static int iter_irpc_next(struct asmctx *c, unsigned int values_pos,
+                          unsigned int *cursor, unsigned int *started,
+                          unsigned int *quote, unsigned int *value_pos)
+{
+    struct das_cold_iter_irpc_next_v1 a;
+    a.c = c;
+    a.values_pos = values_pos;
+    a.cursor = cursor;
+    a.started = started;
+    a.quote = quote;
+    a.value_pos = value_pos;
+    return das_cold_call_v1(2U, &a);
+}
+#endif /* native stage */
+#else
+#if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 5
 static int iter_irpc_next(struct asmctx *c, unsigned int values_pos,
                           unsigned int *cursor, unsigned int *started,
                           unsigned int *quote, unsigned int *value_pos)
@@ -9169,11 +10281,14 @@ static int iter_irpc_next(struct asmctx *c, unsigned int values_pos,
     }
     return *quote == 0U ? 0 : -1;
 }
+#endif /* native stage */
+#endif
 
 #if !defined(DAS_PHASE2_PROGRAM)
 #if !defined(DAS_NATIVE_PHASE2_ONLY)
 static int source_advance(struct asmctx *c);
 #endif
+#if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 6
 static int ir_store_begin(struct asmctx *c)
 {
     das_word_t magic;
@@ -9181,6 +10296,7 @@ static int ir_store_begin(struct asmctx *c)
     magic = DAS_IR_MAGIC;
     return wordfile_append(&c->ir_spill, &magic, 1U);
 }
+#endif /* native stage */
 #endif
 
 #if DAS_ENABLE_OPTIMIZER
@@ -9193,6 +10309,7 @@ static int ir_store_control(struct asmctx *c, unsigned int type)
 }
 #endif
 
+#if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 1
 static int ir_store_append_line(struct asmctx *c, const char *line)
 {
     das_word_t header;
@@ -9223,9 +10340,11 @@ static int ir_store_append_line(struct asmctx *c, const char *line)
     }
     return 0;
 }
+#endif /* native stage */
 
 #if !defined(DAS_PHASE2_PROGRAM)
-#if DAS_ENABLE_OPTIMIZER
+#if DAS_ENABLE_OPTIMIZER || !defined(DAS_NATIVE_PHASE1_ONLY)
+#if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 3
 static int ir_store_read_line(struct asmctx *c, unsigned int *pos,
                               char *line, unsigned int *type)
 {
@@ -9272,6 +10391,7 @@ static int ir_store_read_line(struct asmctx *c, unsigned int *pos,
     *pos += words;
     return 0;
 }
+#endif /* native stage */
 #endif
 #endif
 
@@ -9325,6 +10445,7 @@ static void pass1_reset_semantics_for_ir_replay(struct asmctx *c)
     memset(c->sym_store.cache, 0, sizeof(c->sym_store.cache));
     c->sym_store.spill.words = 0U;
     c->sym_store.records = 0U;
+    c->forward_records = 0U;
     c->sym_store.lookups = 0U;
     c->sym_store.probes = 0U;
 
@@ -9350,7 +10471,9 @@ static void pass1_reset_semantics_for_ir_replay(struct asmctx *c)
 #ifndef DAS_NATIVE
     c->obj_global_count = 0U;
     c->obj_reloc_count = 0U;
+#if !defined(DAS_NATIVE_PHASE1_ONLY)
     c->obj_extended = 0;
+#endif
 #endif
 }
 
@@ -9591,7 +10714,8 @@ static int pass1_replay_indexed_xct(struct asmctx *c)
 
 #endif
 
-#if !defined(DAS_PHASE2_PROGRAM) && !defined(DAS_NATIVE_PHASE2_ONLY)
+#if !defined(DAS_PHASE2_PROGRAM) && !defined(DAS_NATIVE_PHASE2_ONLY) && \
+    (!defined(DAS_NATIVE) || defined(DAS_NATIVE_PHASE1_ONLY))
 static das_word_t phase_header(unsigned int type, unsigned int count)
 {
     return ((das_word_t)(type & DAS_IR_TYPE_MASK) << DAS_IR_TYPE_SHIFT) |
@@ -9704,7 +10828,7 @@ static int phase_export_stream(struct asmctx *c, FILE *out)
 #endif
 
 #if !defined(DAS_NATIVE_PHASE1_ONLY) && \
-    (defined(DAS_NATIVE) || defined(DAS_PHASE2_PROGRAM))
+    (defined(DAS_NATIVE_PHASE2_ONLY) || defined(DAS_PHASE2_PROGRAM))
 static int phase_get_word(struct host_word_input *in, das_word_t *word)
 {
     return host_word_get(in, word) == DAS_INPUT_OK ? 0 : -1;
@@ -9843,6 +10967,7 @@ static int phase_import_state(struct asmctx *c, struct host_word_input *in,
 #endif
 
 #if !defined(DAS_NATIVE_PHASE2_ONLY)
+#if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 5
 static int macro_name_eq(const char *a, size_t an,
                          const char *b, size_t bn)
 {
@@ -9865,7 +10990,9 @@ static int macro_name_eq(const char *a, size_t an,
     }
     return 1;
 }
+#endif /* native stage */
 
+#if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 1 || DAS_NATIVE_STAGE == 5
 static int macro_internal_key(const char *name, char *key, size_t keysz)
 {
     size_t n;
@@ -9886,11 +11013,13 @@ static int macro_internal_key(const char *name, char *key, size_t keysz)
     key[n + 1U] = 0;
     return 0;
 }
+#endif /* native stage */
 
+#if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 5
 static int macro_name_reserved(struct asmctx *c, const char *name)
 {
     if (classify_token(c, name) != DAS_TOK_OTHER ||
-        lookup_op_mn(sixbit_mn(name), 0) >= 0)
+        opcode_name_known(name))
         return 1;
     return streqi(name, "MACRO") || streqi(name, "ENDM") ||
         streqi(name, "REPT") || streqi(name, "IRP") ||
@@ -10027,7 +11156,9 @@ static int macro_parse_definition(struct asmctx *c, char *line,
 fail:
     return -1;
 }
+#endif /* native stage */
 
+#if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 1 || DAS_NATIVE_STAGE == 5
 static int macro_structure_kind(struct asmctx *c, char *line)
 {
     struct das_parsed_line parsed;
@@ -10040,7 +11171,9 @@ static int macro_structure_kind(struct asmctx *c, char *line)
         return 2;
     return 0;
 }
+#endif /* native stage */
 
+#if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 5
 static int macro_validate_endm(struct asmctx *c, char *line)
 {
     struct das_parsed_line parsed;
@@ -10067,8 +11200,7 @@ static int macro_arg_scan(const char *s, unsigned int wanted,
     unsigned int paren;
     unsigned int bracket;
     unsigned int brace;
-    unsigned int quote;
-    int escape;
+    const char *next;
 
     p = s;
     while (*p != 0 && isspace((unsigned char)*p))
@@ -10079,27 +11211,21 @@ static int macro_arg_scan(const char *s, unsigned int wanted,
     }
     start = p;
     n = 1U;
-    paren = bracket = brace = quote = 0U;
-    escape = 0;
+    paren = bracket = brace = 0U;
     for (;;) {
         unsigned int ch;
 
         ch = (unsigned int)(unsigned char)*p;
-        if (quote != 0U) {
-            if (ch == 0U)
+        if (ch == '\'' || ch == '"') {
+            next = text_delimiter_end((char *)p);
+            if (!next)
                 goto fail;
-            if (escape)
-                escape = 0;
-            else if (ch == '\\')
-                escape = 1;
-            else if (ch == quote)
-                quote = 0U;
-            p++;
+            p = next + 1;
             continue;
         }
-        if (ch == '\'' || ch == '"') {
-            quote = ch;
-            p++;
+        next = lexical_span_end((char *)p);
+        if (next != p) {
+            p = next;
             continue;
         }
         if (ch == 0U && (paren != 0U || bracket != 0U || brace != 0U))
@@ -10240,7 +11366,44 @@ static int iter_append_named(struct asmctx *c,
     }
     return 0;
 }
+#endif /* native stage */
 
+#ifdef DAS_NATIVE_STAGE
+struct das_cold_iter_substitute_v1 {
+    struct asmctx *c;
+    const struct das_iter_frame *frame;
+    const char *in;
+    char *out;
+    size_t outsz;
+    char *scratch;
+};
+#endif
+#if defined(DAS_NATIVE_STAGE) && DAS_NATIVE_STAGE == 1
+#if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 1
+static int iter_substitute_line(struct asmctx *c,
+                                const struct das_iter_frame *frame,
+                                const char *in, char *out, size_t outsz,
+                                char *scratch)
+{
+    struct das_cold_iter_substitute_v1 a;
+
+    /* With no escape, expansion is an exact copy; avoid any overlay
+     * reload for ordinary statements inside a repeated body. */
+    if (frame == 0 || strchr(in, '\\') == 0) {
+        strcopy(out, in, outsz);
+        return strlen(in) < outsz ? 0 : -1;
+    }
+    a.c = c;
+    a.frame = frame;
+    a.in = in;
+    a.out = out;
+    a.outsz = outsz;
+    a.scratch = scratch;
+    return das_cold_call_v1(9U, &a);
+}
+#endif /* native stage */
+#else
+#if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 5
 static int iter_substitute_line(struct asmctx *c,
                                 const struct das_iter_frame *frame,
                                 const char *in, char *out, size_t outsz,
@@ -10248,8 +11411,7 @@ static int iter_substitute_line(struct asmctx *c,
 {
     const char *p;
     size_t used;
-    unsigned int quote;
-    int escape;
+    const char *comment;
 
     if (frame == 0) {
         strcopy(out, in, outsz);
@@ -10258,10 +11420,9 @@ static int iter_substitute_line(struct asmctx *c,
     p = in;
     used = 0U;
     out[0] = 0;
-    quote = 0U;
-    escape = 0;
+    comment = template_comment_end(in);
     while (*p != 0) {
-        if (quote == 0U && *p == ';')
+        if (p >= comment)
             return macro_append_text(out, outsz, &used, p, strlen(p));
         if (*p == '\\' && isname0((unsigned char)p[1])) {
             const char *q;
@@ -10283,20 +11444,14 @@ static int iter_substitute_line(struct asmctx *c,
         }
         if (macro_append_text(out, outsz, &used, p, 1U) != 0)
             return -1;
-        if (escape) {
-            escape = 0;
-        } else if (quote != 0U && (unsigned int)(unsigned char)*p == quote) {
-            quote = 0U;
-        } else if (quote != 0U && *p == '\\') {
-            escape = 1;
-        } else if (quote == 0U && (*p == '\'' || *p == '"')) {
-            quote = (unsigned int)(unsigned char)*p;
-        }
         p++;
     }
     return 0;
 }
+#endif /* native stage */
+#endif
 
+#if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 5
 static int macro_substitute_line(struct asmctx *c, unsigned int def_pos,
                                  unsigned int arg_pos, unsigned int call_id,
                                  const char *in, char *out, size_t outsz,
@@ -10305,16 +11460,14 @@ static int macro_substitute_line(struct asmctx *c, unsigned int def_pos,
 {
     const char *p;
     size_t used;
-    unsigned int quote;
-    int escape;
+    const char *comment;
 
     p = in;
     used = 0U;
     out[0] = 0;
-    quote = 0U;
-    escape = 0;
+    comment = template_comment_end(in);
     while (*p != 0) {
-        if (quote == 0U && *p == ';')
+        if (p >= comment)
             return macro_append_text(out, outsz, &used, p, strlen(p));
         if (*p == '\\') {
             const char *q;
@@ -10329,8 +11482,6 @@ static int macro_substitute_line(struct asmctx *c, unsigned int def_pos,
             if (*q == '\\') {
                 if (macro_append_text(out, outsz, &used, "\\", 1U) != 0)
                     goto fail;
-                if (quote != 0U)
-                    escape = 1;
                 p += 2;
                 continue;
             }
@@ -10402,13 +11553,6 @@ static int macro_substitute_line(struct asmctx *c, unsigned int def_pos,
         }
         if (macro_append_text(out, outsz, &used, p, 1U) != 0)
             goto fail;
-        if (escape) {
-            escape = 0;
-        } else if (quote != 0U && (unsigned int)(unsigned char)*p == quote) {
-            quote = 0U;
-        } else if (quote == 0U && (*p == '\'' || *p == '"')) {
-            quote = (unsigned int)(unsigned char)*p;
-        }
         p++;
     }
     return 0;
@@ -10416,7 +11560,9 @@ static int macro_substitute_line(struct asmctx *c, unsigned int def_pos,
 fail:
     return -1;
 }
+#endif /* native stage */
 
+#if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 1
 static int macro_lookup(struct asmctx *c, const char *name,
                         unsigned int *def_pos)
 {
@@ -10442,7 +11588,34 @@ static int macro_frame_contains(const struct das_macro_frame *frame,
     }
     return 0;
 }
+#endif /* native stage */
 
+#ifdef DAS_NATIVE_STAGE
+struct das_cold_rept_find_end_v1 {
+    struct asmctx *c;
+    unsigned int first;
+    unsigned int limit;
+    unsigned int *end_line;
+    unsigned int *after_end;
+};
+#endif
+#if defined(DAS_NATIVE_STAGE) && DAS_NATIVE_STAGE == 1
+#if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 1
+static int rept_find_end(struct asmctx *c, unsigned int first,
+                         unsigned int limit, unsigned int *end_line,
+                         unsigned int *after_end)
+{
+    struct das_cold_rept_find_end_v1 a;
+    a.c = c;
+    a.first = first;
+    a.limit = limit;
+    a.end_line = end_line;
+    a.after_end = after_end;
+    return das_cold_call_v1(3U, &a);
+}
+#endif /* native stage */
+#else
+#if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 5
 static int rept_find_end(struct asmctx *c, unsigned int first,
                          unsigned int limit, unsigned int *end_line,
                          unsigned int *after_end)
@@ -10481,7 +11654,40 @@ static int rept_find_end(struct asmctx *c, unsigned int first,
     }
     return -1;
 }
+#endif /* native stage */
+#endif
 
+#ifdef DAS_NATIVE_STAGE
+struct das_cold_capture_rept_body_v1 {
+    struct asmctx *c;
+    struct das_char_reader *reader;
+    char *line;
+    char *tmp;
+    unsigned int active_depth;
+    unsigned int *first;
+    unsigned int *after;
+};
+#endif
+#if defined(DAS_NATIVE_STAGE) && DAS_NATIVE_STAGE == 1
+#if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 1
+static int capture_rept_body(struct asmctx *c, struct das_char_reader *reader,
+                             char *line, char *tmp, unsigned int active_depth,
+                             unsigned int *first, unsigned int *after
+                             )
+{
+    struct das_cold_capture_rept_body_v1 a;
+    a.c = c;
+    a.reader = reader;
+    a.line = line;
+    a.tmp = tmp;
+    a.active_depth = active_depth;
+    a.first = first;
+    a.after = after;
+    return das_cold_call_v1(4U, &a);
+}
+#endif /* native stage */
+#else
+#if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 5
 static int capture_rept_body(struct asmctx *c, struct das_char_reader *reader,
                              char *line, char *tmp, unsigned int active_depth,
                              unsigned int *first, unsigned int *after
@@ -10495,7 +11701,7 @@ static int capture_rept_body(struct asmctx *c, struct das_char_reader *reader,
         int lr;
         int kind;
 
-        lr = das_read_line(reader, line, DAS_MAX_LINE);
+        lr = das_read_line(reader, line, DAS_MAX_LINE, literal_word_operator);
         if (lr == DAS_INPUT_EOF) {
             fprintf(stderr, DAS_DIAG("das: unterminated rept\n",
                 "das: unterminated .rept directive\n"));
@@ -10537,7 +11743,39 @@ static int capture_rept_body(struct asmctx *c, struct das_char_reader *reader,
 fail:
     return -1;
 }
+#endif /* native stage */
+#endif
 
+#ifdef DAS_NATIVE_STAGE
+struct das_cold_capture_macro_body_v1 {
+    struct asmctx *c;
+    struct das_char_reader *reader;
+    const char *definition;
+    char *line;
+    char *tmp;
+    unsigned int *def_pos;
+};
+#endif
+#if defined(DAS_NATIVE_STAGE) && DAS_NATIVE_STAGE == 1
+#if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 1
+static int capture_macro_body(struct asmctx *c,
+                              struct das_char_reader *reader,
+                              const char *definition, char *line, char *tmp,
+                              unsigned int *def_pos
+                              )
+{
+    struct das_cold_capture_macro_body_v1 a;
+    a.c = c;
+    a.reader = reader;
+    a.definition = definition;
+    a.line = line;
+    a.tmp = tmp;
+    a.def_pos = def_pos;
+    return das_cold_call_v1(5U, &a);
+}
+#endif /* native stage */
+#else
+#if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 5
 static int capture_macro_body(struct asmctx *c,
                               struct das_char_reader *reader,
                               const char *definition, char *line, char *tmp,
@@ -10567,7 +11805,7 @@ static int capture_macro_body(struct asmctx *c,
         int lr;
         int kind;
 
-        lr = das_read_line(reader, line, DAS_MAX_LINE);
+        lr = das_read_line(reader, line, DAS_MAX_LINE, literal_word_operator);
         if (lr == DAS_INPUT_EOF) {
             fprintf(stderr, DAS_DIAG("das: unterminated macro\n",
                 "das: unterminated .macro directive\n"));
@@ -10610,7 +11848,34 @@ static int capture_macro_body(struct asmctx *c,
 fail:
     return -1;
 }
+#endif /* native stage */
+#endif
 
+#ifdef DAS_NATIVE_STAGE
+struct das_cold_discard_macro_body_v1 {
+    struct asmctx *c;
+    struct das_char_reader *reader;
+    char *line;
+    char *tmp;
+};
+#endif
+#if defined(DAS_NATIVE_STAGE) && DAS_NATIVE_STAGE == 1
+#if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 1
+static int discard_macro_body(struct asmctx *c,
+                              struct das_char_reader *reader,
+                              char *line, char *tmp
+                              )
+{
+    struct das_cold_discard_macro_body_v1 a;
+    a.c = c;
+    a.reader = reader;
+    a.line = line;
+    a.tmp = tmp;
+    return das_cold_call_v1(6U, &a);
+}
+#endif /* native stage */
+#else
+#if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 5
 static int discard_macro_body(struct asmctx *c,
                               struct das_char_reader *reader,
                               char *line, char *tmp
@@ -10620,7 +11885,7 @@ static int discard_macro_body(struct asmctx *c,
         int lr;
         int kind;
 
-        lr = das_read_line(reader, line, DAS_MAX_LINE);
+        lr = das_read_line(reader, line, DAS_MAX_LINE, literal_word_operator);
         if (lr == DAS_INPUT_EOF) {
             fprintf(stderr, DAS_DIAG("das: unterminated macro\n",
                 "das: unterminated .macro directive\n"));
@@ -10642,7 +11907,10 @@ static int discard_macro_body(struct asmctx *c,
             return macro_validate_endm(c, tmp) > 0 ? 0 : -1;
     }
 }
+#endif /* native stage */
+#endif
 
+#if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 5
 static int macro_definition_end(struct asmctx *c, unsigned int def_pos,
                                 unsigned int *first, unsigned int *after)
 {
@@ -10682,38 +11950,59 @@ static int macro_definition_end(struct asmctx *c, unsigned int def_pos,
     }
     return -1;
 }
+#endif /* native stage */
 
-static int macro_prepare_invocation(struct asmctx *c, char *line,
-                                    char *scratch, char *label,
-                                    size_t labelsz, unsigned int *def_pos,
-                                    unsigned int *arg_pos,
-                                    unsigned int *call_id)
+#ifdef DAS_NATIVE_STAGE
+struct das_cold_macro_prepare_found_v1 {
+    struct asmctx *c;
+    struct das_parsed_line *parsed;
+    char *scratch;
+    char *label;
+    size_t labelsz;
+    unsigned int *def_pos;
+    unsigned int *arg_pos;
+    unsigned int *call_id;
+};
+#endif
+#if defined(DAS_NATIVE_STAGE) && DAS_NATIVE_STAGE == 1
+#if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 1
+static int macro_prepare_found(struct asmctx *c,
+        struct das_parsed_line *parsed, char *scratch, char *label,
+        size_t labelsz, unsigned int *def_pos, unsigned int *arg_pos,
+        unsigned int *call_id)
 {
-    struct das_parsed_line parsed;
+    struct das_cold_macro_prepare_found_v1 a;
+    a.c = c;
+    a.parsed = parsed;
+    a.scratch = scratch;
+    a.label = label;
+    a.labelsz = labelsz;
+    a.def_pos = def_pos;
+    a.arg_pos = arg_pos;
+    a.call_id = call_id;
+    return das_cold_call_v1(7U, &a);
+}
+#endif /* native stage */
+#else
+#if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 5
+static int macro_prepare_found(struct asmctx *c,
+        struct das_parsed_line *parsed, char *scratch, char *label,
+        size_t labelsz, unsigned int *def_pos, unsigned int *arg_pos,
+        unsigned int *call_id)
+{
     unsigned int expected;
     unsigned int count;
     unsigned int next;
     size_t n;
-    int found;
 
-    label[0] = 0;
-    if (parse_line_head(c, line, &parsed) == 0 || parsed.stmt == 0)
-        return 0;
-    /* Macro names cannot shadow dotted directives or real opcodes. */
-    if (parsed.stmt[0] == '.' ||
-        lookup_op_mn(sixbit_mn(parsed.key), 0) >= 0)
-        return 0;
-    found = macro_lookup(c, parsed.key, def_pos);
-    if (!found)
-        return 0;
     if (rept_store_read_line(c, *def_pos, c->rept_spill.words,
             scratch, &next) != 0 ||
         macro_parse_definition(c, scratch, label, labelsz,
             &expected) <= 0)
         goto fail;
-    if (macro_arg_scan(parsed.rest, 0U, 0, 0, &count) != 0) {
+    if (macro_arg_scan(parsed->rest, 0U, 0, 0, &count) != 0) {
         fprintf(stderr, DAS_DIAG("das: bad macro invocation\n",
-            "das: malformed macro invocation arguments: %s\n"), parsed.stmt);
+            "das: malformed macro invocation arguments: %s\n"), parsed->stmt);
         goto fail;
     }
     if (count != expected) {
@@ -10725,17 +12014,17 @@ static int macro_prepare_invocation(struct asmctx *c, char *line,
     /* The definition-name scratch is not an invocation label. */
     label[0] = 0;
     *arg_pos = c->rept_spill.words;
-    if (rept_store_append_line(c, parsed.rest) != 0) {
+    if (rept_store_append_line(c, parsed->rest) != 0) {
         fprintf(stderr, DAS_DIAG("das: macro scratch\n",
             "das: cannot retain macro invocation arguments\n"));
         goto fail;
     }
     *call_id = c->source_serial;
-    if (parsed.label != 0) {
-        n = parsed.label_len;
+    if (parsed->label != 0) {
+        n = parsed->label_len;
         if (n + 2U > labelsz)
             goto fail;
-        memcpy(label, parsed.label, n);
+        memcpy(label, parsed->label, n);
         label[n] = ':';
         label[n + 1U] = 0;
     }
@@ -10744,7 +12033,35 @@ static int macro_prepare_invocation(struct asmctx *c, char *line,
 fail:
     return -1;
 }
+#endif /* native stage */
+#endif
 
+#if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 1
+static int macro_prepare_invocation(struct asmctx *c, char *line,
+                                    char *scratch, char *label,
+                                    size_t labelsz, unsigned int *def_pos,
+                                    unsigned int *arg_pos,
+                                    unsigned int *call_id)
+{
+    struct das_parsed_line parsed;
+    int found;
+
+    label[0] = 0;
+    if (parse_line_head(c, line, &parsed) == 0 || parsed.stmt == 0)
+        return 0;
+    /* Macro names cannot shadow dotted directives or real opcodes. */
+    if (parsed.stmt[0] == '.' ||
+        opcode_name_known(parsed.key))
+        return 0;
+    found = macro_lookup(c, parsed.key, def_pos);
+    if (!found)
+        return 0;
+    return macro_prepare_found(c, &parsed, scratch, label, labelsz,
+        def_pos, arg_pos, call_id);
+}
+#endif /* native stage */
+
+#if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 5
 static int macro_materialize(struct asmctx *c, unsigned int def_pos,
                              unsigned int arg_pos, unsigned int call_id,
                              unsigned int first, unsigned int after,
@@ -10798,6 +12115,52 @@ static int macro_materialize(struct asmctx *c, unsigned int def_pos,
     *expanded_after = c->rept_spill.words;
     return 0;
 }
+#endif /* native stage */
+
+#ifdef DAS_NATIVE_STAGE
+struct das_cold_macro_expand_body_v1 {
+    struct asmctx *c;
+    unsigned int def_pos;
+    unsigned int arg_pos;
+    unsigned int call_id;
+    unsigned int *expanded_first;
+    unsigned int *expanded_after;
+    const struct das_iter_frame *iter_frame;
+};
+#endif
+#if defined(DAS_NATIVE_STAGE) && DAS_NATIVE_STAGE == 1
+#if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 1
+static int macro_expand_body(struct asmctx *c, unsigned int def_pos,
+        unsigned int arg_pos, unsigned int call_id,
+        unsigned int *expanded_first, unsigned int *expanded_after,
+        const struct das_iter_frame *iter_frame)
+{
+    struct das_cold_macro_expand_body_v1 a;
+    a.c = c;
+    a.def_pos = def_pos;
+    a.arg_pos = arg_pos;
+    a.call_id = call_id;
+    a.expanded_first = expanded_first;
+    a.expanded_after = expanded_after;
+    a.iter_frame = iter_frame;
+    return das_cold_call_v1(8U, &a);
+}
+#endif /* native stage */
+#else
+#if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 5
+static int macro_expand_body(struct asmctx *c, unsigned int def_pos,
+        unsigned int arg_pos, unsigned int call_id,
+        unsigned int *expanded_first, unsigned int *expanded_after,
+        const struct das_iter_frame *iter_frame)
+{
+    unsigned int first, after;
+    if (macro_definition_end(c, def_pos, &first, &after) != 0)
+        return -1;
+    return macro_materialize(c, def_pos, arg_pos, call_id, first, after,
+        expanded_first, expanded_after, iter_frame);
+}
+#endif /* native stage */
+#endif
 
 static int pass1_file(struct asmctx *c, const char *infile, int *sec,
                       int depth, int input_format,
@@ -10814,6 +12177,7 @@ static int pass1_rept_body(struct asmctx *c, const char *source_path,
                            unsigned int macro_depth,
                            const struct das_iter_frame *iter_frame);
 
+#if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 1
 static int pass1_iter_body(struct asmctx *c, const char *source_path,
                            int kind, unsigned int name_pos,
                            unsigned int values_pos, unsigned int first,
@@ -10923,8 +12287,6 @@ static int pass1_macro_invoke(struct asmctx *c, const char *source_path,
                               const struct das_iter_frame *iter_frame)
 {
     struct das_macro_frame frame;
-    unsigned int first;
-    unsigned int after;
     unsigned int expanded_first;
     unsigned int expanded_after;
 
@@ -10938,8 +12300,7 @@ static int pass1_macro_invoke(struct asmctx *c, const char *source_path,
             "das: recursive macro invocation is not allowed\n"));
         return 1;
     }
-    if (macro_definition_end(c, def_pos, &first, &after) != 0 ||
-        macro_materialize(c, def_pos, arg_pos, call_id, first, after,
+    if (macro_expand_body(c, def_pos, arg_pos, call_id,
             &expanded_first, &expanded_after, iter_frame) != 0) {
         fprintf(stderr, DAS_DIAG("das: macro scratch\n",
             "das: malformed retained macro definition\n"));
@@ -11031,6 +12392,7 @@ static int pass1_rept_body(struct asmctx *c, const char *source_path,
         }
         strcopy(tmp, line, DAS_MAX_LINE);
         dot = sec_base(c, *sec) + c->loc[*sec];
+        c->eval_section = *sec;
         if (conditional_line(c, tmp, cond, dot, &handled))
             goto fail;
         if (handled) {
@@ -11057,6 +12419,7 @@ static int pass1_rept_body(struct asmctx *c, const char *source_path,
             goto fail;
         }
         strcopy(tmp, line, DAS_MAX_LINE);
+        c->eval_section = *sec;
         if (rept_count_line(c, tmp, dot, &count, &kind))
             goto fail;
         if (kind == DAS_REPT_END) {
@@ -11277,7 +12640,7 @@ static int pass1_file(struct asmctx *c, const char *infile, int *sec,
     for (;;) {
         int ir;
 
-        lr = das_read_line(&reader, line, DAS_MAX_LINE);
+        lr = das_read_line(&reader, line, DAS_MAX_LINE, literal_word_operator);
         if (lr == DAS_INPUT_EOF)
             break;
         if (lr == DAS_INPUT_TOOLONG) {
@@ -11307,6 +12670,7 @@ static int pass1_file(struct asmctx *c, const char *infile, int *sec,
 
             strcopy(tmp, line, DAS_MAX_LINE);
             dot = sec_base(c, *sec) + c->loc[*sec];
+            c->eval_section = *sec;
             if (conditional_line(c, tmp, cond, dot, &handled)) {
                 goto fail;
             }
@@ -11366,6 +12730,7 @@ static int pass1_file(struct asmctx *c, const char *infile, int *sec,
 
             dot = sec_base(c, *sec) + c->loc[*sec];
             strcopy(tmp, line, DAS_MAX_LINE);
+            c->eval_section = *sec;
             if (rept_count_line(c, tmp, dot, &count, &kind)) {
                 goto fail;
             }
@@ -11489,6 +12854,7 @@ fail:
     fclose(f);
     return 1;
 }
+#endif /* native stage */
 #endif
 
 #if !defined(DAS_NATIVE_PHASE1_ONLY)
@@ -11629,6 +12995,7 @@ static int pass2_emit_pending_jrst(struct asmctx *c, int *sec,
 #define pass2_emit_pending_jrst(c, sec, loc, out) (0)
 #endif
 
+#if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 3
 static int pass2_line(struct asmctx *c, char *line, int *sec,
                       unsigned int loc[4], struct das_output *out)
 {
@@ -11636,6 +13003,7 @@ static int pass2_line(struct asmctx *c, char *line, int *sec,
     int nwords;
     unsigned int off;
 
+    c->eval_section = *sec;
     if (parse_line_head(c, line, &parsed) == 0)
         return 0;
 #if DAS_ENABLE_OPTIMIZER
@@ -12029,7 +13397,9 @@ static int pass2_line(struct asmctx *c, char *line, int *sec,
     loc[*sec] += (unsigned int)nwords;
     return 0;
 }
+#endif /* native stage */
 #if !defined(DAS_NATIVE_PHASE2_ONLY) && !defined(DAS_PHASE2_PROGRAM)
+#if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 3
 static int pass2_ir(struct asmctx *c, int *sec, unsigned int loc[4],
                     struct das_output *out)
 {
@@ -12103,9 +13473,10 @@ static int pass2_ir(struct asmctx *c, int *sec, unsigned int loc[4],
         return 1;
     return 0;
 }
+#endif /* native stage */
 #endif
 
-#if defined(DAS_NATIVE) || defined(DAS_PHASE2_PROGRAM)
+#if defined(DAS_NATIVE_PHASE2_ONLY) || defined(DAS_PHASE2_PROGRAM)
 static int phase_read_line_record(struct host_word_input *in,
                                   unsigned int *remaining,
                                   char *line, unsigned int *type)
@@ -12227,6 +13598,7 @@ static int pass2_phase_stream(struct asmctx *c, struct host_word_input *in,
 /* DOBJ section lengths are independent 18-bit fields, not a loaded
  * process image. Check before serialization (including phase replay).
  * Keep the existing direct-DXR process policy separate. */
+#if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 2
 static void native_check_output_size_v1(struct asmctx *c)
 {
     unsigned int text = c->loc[DAS_SEC_TEXT];
@@ -12243,10 +13615,11 @@ static void native_check_output_size_v1(struct asmctx *c)
          text_total(c) + data + bss + EXEC_DXR_STACK_WORDS > 040000U))
         die("output exceeds native DXR process limit");
 }
+#endif /* native stage */
 #endif
 
 #if !defined(DAS_NATIVE_PHASE2_ONLY)
-#ifndef DAS_PHASE2_PROGRAM
+#if !defined(DAS_PHASE2_PROGRAM) && (!defined(DAS_NATIVE) || defined(DAS_NATIVE_PHASE1_ONLY))
 static int assemble_phase1_stream(const char *infile, const char *outfile,
                                   FILE *phaseout, int input_format)
 {
@@ -12276,6 +13649,7 @@ static int assemble_phase1_stream(const char *infile, const char *outfile,
     }
     das_note_work(c, 0U);
     sec = DAS_SEC_TEXT;
+    c->pass1_active = 1;
     memset(&cond, 0, sizeof(cond));
     opt_reset(c);
     rc = pass1_file(c, infile, &sec, 0, input_format, &cond,
@@ -12284,16 +13658,22 @@ static int assemble_phase1_stream(const char *infile, const char *outfile,
     if (rc == 0)
         rc = pass1_replay_indexed_xct(c);
 #endif
-    if (rc != 0) {
+    if (rc != 0 || resolve_forward_assignments(c)) {
         store_close(c);
         return 1;
     }
     if (c->entry_name[0]) {
         if (!find_sym(c, c->entry_name, &entry_sym))
             die("undefined entry");
+        if (!c->object_mode &&
+            (entry_sym.sec & DAS_SYM_SEC_MASK) >= DAS_SEC_EXT)
+            die("unresolved entry assignment");
         c->entry = sec_base(c, entry_sym.sec & DAS_SYM_SEC_MASK) +
             (unsigned int)(entry_sym.off & DAS_HALF_MASK);
     } else if (find_sym(c, "main", &entry_sym)) {
+        if (!c->object_mode &&
+            (entry_sym.sec & DAS_SYM_SEC_MASK) >= DAS_SEC_EXT)
+            die("unresolved entry assignment");
         c->entry = sec_base(c, entry_sym.sec & DAS_SYM_SEC_MASK) +
             (unsigned int)(entry_sym.off & DAS_HALF_MASK);
     }
@@ -12347,7 +13727,7 @@ static int assemble_phase1_file(const char *infile, const char *outfile,
 #endif
 
 #if !defined(DAS_NATIVE_PHASE1_ONLY)
-#if defined(DAS_NATIVE) || defined(DAS_PHASE2_PROGRAM)
+#if defined(DAS_NATIVE_PHASE2_ONLY) || defined(DAS_PHASE2_PROGRAM)
 static int assemble_phase2_stream(FILE *f, const char *outfile)
 {
     FILE *o;
@@ -12564,6 +13944,369 @@ static int assemble_phase2_file(const char *phasefile, const char *outfile)
 #endif
 
 #if !defined(DAS_NATIVE_PHASE1_ONLY) && !defined(DAS_NATIVE_PHASE2_ONLY) && !defined(DAS_PHASE2_PROGRAM)
+#ifdef DAS_NATIVE
+struct das_native_job_v1 {
+    struct asmctx *ctx;
+    const char *infile;
+    const char *outfile;
+    int input_format;
+    struct das_output output;
+    FILE *outfile_handle;
+    unsigned int emit_loc[4];
+#ifdef DAS_NATIVE_STAGE
+    int argc;
+    kword_t **argv;
+    kword_t **envp;
+    char input_path[SYS_RUN_ARG_MAX_CHARS+1U];
+    char output_path[SYS_RUN_ARG_MAX_CHARS+1U];
+    char scratch_stem[SYS_RUN_PATH_MAX_CHARS+1U];
+#endif
+};
+
+#if !defined(DAS_NATIVE_STAGE)
+#define DAS_STAGE_ENTRY static
+#else
+#define DAS_STAGE_ENTRY
+#endif
+
+#if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 1
+#if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 1
+DAS_STAGE_ENTRY int das_layout_entry_v1(void *arg)
+{
+    struct das_native_job_v1 *job = (struct das_native_job_v1 *)arg;
+    struct asmctx *c = job->ctx;
+    struct das_cond_state cond;
+    int sec = DAS_SEC_TEXT;
+
+    c->pass1_active = 1;
+    memset(&cond, 0, sizeof(cond));
+    opt_reset(c);
+    return pass1_file(c, job->infile, &sec, 0, job->input_format,
+        &cond, 0U, 0, 0U, 0);
+}
+#endif /* native stage */
+#endif
+
+#if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 2
+#if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 2
+DAS_STAGE_ENTRY int das_prepare_entry_v1(void *arg)
+{
+    struct das_native_job_v1 *job = (struct das_native_job_v1 *)arg;
+    struct asmctx *c = job->ctx;
+    const char *outfile = job->outfile;
+    struct sym entry_sym;
+    unsigned int image_words, reloc_words;
+    int rc;
+    FILE *o;
+
+#ifdef DAS_NATIVE_STAGE
+    c->layout_set_count = c->set_serial;
+#endif
+    if (resolve_forward_assignments(c))
+        return 1;
+    if (c->entry_name[0]) {
+        if (!find_sym(c, c->entry_name, &entry_sym))
+            die("undefined entry");
+        if (!c->object_mode &&
+            (entry_sym.sec & DAS_SYM_SEC_MASK) >= DAS_SEC_EXT)
+            die("unresolved entry assignment");
+        c->entry = sec_base(c, entry_sym.sec & DAS_SYM_SEC_MASK) +
+            (unsigned int)(entry_sym.off & DAS_HALF_MASK);
+    } else if (find_sym(c, "main", &entry_sym)) {
+        if (!c->object_mode &&
+            (entry_sym.sec & DAS_SYM_SEC_MASK) >= DAS_SEC_EXT)
+            die("unresolved entry assignment");
+        c->entry = sec_base(c, entry_sym.sec & DAS_SYM_SEC_MASK) +
+            (unsigned int)(entry_sym.off & DAS_HALF_MASK);
+    }
+    image_words = text_total(c) + c->loc[DAS_SEC_DATA];
+    if (image_words == 0U && c->loc[DAS_SEC_BSS] == 0U)
+        die("empty image");
+    if (!c->object_mode && image_words != 0U && c->entry >= image_words)
+        die("entry outside image");
+    reloc_words = (image_words + 35U) / 36U;
+    c->relmap_words = reloc_words;
+    das_note_work(c, 0U);
+    native_check_output_size_v1(c);
+
+    /* Expansion has returned completely. No source-reader, macro or
+     * iterator frame survives an overlay replacement. */
+    if (fclose(c->rept_spill.file) != 0) {
+        c->rept_spill.file = 0;
+        scratch_remove(c, &c->rept_spill);
+        return 1;
+    }
+    c->rept_spill.file = 0;
+    scratch_remove(c, &c->rept_spill);
+    if (scratch_open(c->object_mode ? &c->obj_reloc_spill :
+            &c->relmap_spill,
+#ifdef DAS_NATIVE_STAGE
+            c->scratch_base,
+#else
+            outfile,
+#endif
+            c->object_mode ? ".DOR" : ".DRM") != 0)
+        return 1;
+    o = fopen(outfile, "w+b");
+    if (!o) {
+        perror(outfile);
+        return 1;
+    }
+    if (c->object_mode)
+        rc = output_begin_object(&job->output, o, c, image_words);
+    else {
+        rc = output_begin(&job->output, o, c->entry, image_words,
+                          c->loc[DAS_SEC_BSS], 0, reloc_words);
+        if (rc == 0)
+            rc = output_begin_reloc_spill(&job->output, &c->relmap_spill);
+    }
+    if (rc != 0) {
+        perror(outfile);
+        fclose(o);
+        remove(outfile);
+        return 1;
+    }
+    job->outfile_handle = o;
+    return 0;
+}
+#endif /* native stage */
+#endif
+
+#if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 3
+#if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 3
+DAS_STAGE_ENTRY int das_emit_entry_v1(void *arg)
+{
+    struct das_native_job_v1 *job = (struct das_native_job_v1 *)arg;
+    struct asmctx *c = job->ctx;
+    int pass2_sec, rc;
+
+    memset(job->emit_loc, 0, sizeof(job->emit_loc));
+    pass2_sec = DAS_SEC_TEXT;
+    c->set_serial = 0U;
+    c->source_serial = 0U;
+    opt_reset(c);
+    rc = pass2_ir(c, &pass2_sec, job->emit_loc, &job->output);
+    return rc;
+}
+#endif /* native stage */
+#endif
+
+#if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 4
+#if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 4
+DAS_STAGE_ENTRY int das_finish_entry_v1(void *arg)
+{
+    struct das_native_job_v1 *job = (struct das_native_job_v1 *)arg;
+    struct asmctx *c = job->ctx;
+    int rc;
+
+    rc = fill_literals(c, &job->output);
+    if (rc != 0)
+        return rc;
+    if (rc == 0 &&
+        (job->emit_loc[DAS_SEC_TEXT] != c->loc[DAS_SEC_TEXT] ||
+         job->emit_loc[DAS_SEC_DATA] != c->loc[DAS_SEC_DATA] ||
+         job->emit_loc[DAS_SEC_BSS] != c->loc[DAS_SEC_BSS])) {
+        fprintf(stderr, DAS_DIAG("das: source changed", "das: source changed between passes"));
+        rc = 1;
+    }
+    if (rc != 0)
+        return rc;
+    if (c->object_mode)
+        rc = output_finish_object(&job->output);
+    else
+        rc = output_finish(&job->output);
+    if (rc != 0)
+        perror(job->outfile);
+    return rc;
+}
+#endif /* native stage */
+#endif
+
+#if defined(DAS_NATIVE_STAGE) && DAS_NATIVE_STAGE == 5
+#if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 5
+int das_cold_entry_v1(void *p)
+{
+    struct das_cold_request_v1 *arg = (struct das_cold_request_v1 *)p;
+    switch (arg->operation) {
+    case 0U: {
+        struct das_cold_iter_store_spec_v1 *a = (struct das_cold_iter_store_spec_v1 *)arg->data;
+        return iter_store_spec(a->c, a->line, a->name_pos, a->values_pos);
+    }
+    case 1U: {
+        struct das_cold_iter_irp_next_v1 *a = (struct das_cold_iter_irp_next_v1 *)arg->data;
+        return iter_irp_next(a->c, a->values_pos, a->cursor, a->started, a->value_pos);
+    }
+    case 2U: {
+        struct das_cold_iter_irpc_next_v1 *a = (struct das_cold_iter_irpc_next_v1 *)arg->data;
+        return iter_irpc_next(a->c, a->values_pos, a->cursor, a->started, a->quote, a->value_pos);
+    }
+    case 3U: {
+        struct das_cold_rept_find_end_v1 *a = (struct das_cold_rept_find_end_v1 *)arg->data;
+        return rept_find_end(a->c, a->first, a->limit, a->end_line, a->after_end);
+    }
+    case 4U: {
+        struct das_cold_capture_rept_body_v1 *a = (struct das_cold_capture_rept_body_v1 *)arg->data;
+        return capture_rept_body(a->c, a->reader, a->line, a->tmp, a->active_depth, a->first, a->after);
+    }
+    case 5U: {
+        struct das_cold_capture_macro_body_v1 *a = (struct das_cold_capture_macro_body_v1 *)arg->data;
+        return capture_macro_body(a->c, a->reader, a->definition, a->line, a->tmp, a->def_pos);
+    }
+    case 6U: {
+        struct das_cold_discard_macro_body_v1 *a = (struct das_cold_discard_macro_body_v1 *)arg->data;
+        return discard_macro_body(a->c, a->reader, a->line, a->tmp);
+    }
+    case 7U: {
+        struct das_cold_macro_prepare_found_v1 *a = (struct das_cold_macro_prepare_found_v1 *)arg->data;
+        return macro_prepare_found(a->c, a->parsed, a->scratch, a->label, a->labelsz, a->def_pos, a->arg_pos, a->call_id);
+    }
+    case 8U: {
+        struct das_cold_macro_expand_body_v1 *a = (struct das_cold_macro_expand_body_v1 *)arg->data;
+        return macro_expand_body(a->c, a->def_pos, a->arg_pos, a->call_id, a->expanded_first, a->expanded_after, a->iter_frame);
+    }
+    case 9U: {
+        struct das_cold_iter_substitute_v1 *a =
+            (struct das_cold_iter_substitute_v1 *)arg->data;
+        return iter_substitute_line(a->c, a->frame, a->in, a->out,
+            a->outsz, a->scratch);
+    }
+    case 10U: {
+        struct das_cold_literal_canonicalize_v1 *a = (struct das_cold_literal_canonicalize_v1 *)arg->data;
+        return literal_canonicalize(a->c, a->expr, a->len, a->out, a->cap);
+    }
+    case 11U: {
+        struct das_cold_pass1_assignment_v1 *a = (struct das_cold_pass1_assignment_v1 *)arg->data;
+        return pass1_assignment(a->c, a->parsed, a->dot);
+    }
+    case 12U: {
+        struct das_cold_define_assignment_v1 *a = (struct das_cold_define_assignment_v1 *)arg->data;
+        return define_assignment(a->c, a->parsed, a->dot);
+    }
+    default:
+        return -1;
+    }
+}
+#endif /* native stage */
+#endif
+
+#if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 0
+#ifdef DAS_NATIVE_STAGE
+#include "das_overlay_v1.h"
+#ifndef DAS_NATIVE_WINDOW_WORDS
+#define DAS_NATIVE_WINDOW_WORDS 10512U
+#endif
+kword_t das_overlay_window_v1[DAS_NATIVE_WINDOW_WORDS];
+extern const kword_t das_overlay_manifest_v1[];
+static struct das_overlay_v1 das_stage_loader_v1 = DAS_OVERLAY_INIT_V1;
+
+/* No ordinary source statement needs this gate. A child only performs
+ * a bounded leaf operation and returns after the parent is restored. */
+#if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 0
+int das_cold_call_v1(unsigned int operation, void *data)
+{
+    struct das_cold_request_v1 request;
+    int result;
+
+    request.operation = operation;
+    request.data = data;
+    if (das_overlay_child_v1(&das_stage_loader_v1, 4U, &request,
+            &result) != 0)
+        die("cannot load cold overlay");
+    return result;
+}
+#endif /* native stage */
+
+static kword_t das_stage_path_v1[] = {
+    31UL,
+    PDP10_SIX6('/','O','P','T','I','O'),
+    PDP10_SIX6('N','/','B','A','S','E'),
+    PDP10_SIX6('/','L','I','B','E','X'),
+    PDP10_SIX6('E','C','/','D','A','S'),
+    PDP10_SIX6('/','D','O','V','L','0'),
+    PDP10_SIX6('1',' ',' ',' ',' ',' ')
+};
+#endif
+#if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 0
+#ifdef DAS_NATIVE_STAGE
+static int assemble_staged_v2(int argc, kword_t **argv, kword_t **envp)
+#else
+static int assemble_file(const char *infile, const char *outfile,
+                         int input_format)
+#endif
+{
+    struct asmctx *c = &das_native_ctx;
+    struct das_native_job_v1 job;
+    int rc;
+#ifdef DAS_NATIVE_STAGE
+    /* Release inherited stream slots before acquiring the overlay fd.
+     * With no inherited stdin/stdout, OPEN may return fd 0 or 1.
+     * Closing these slots from the setup overlay would close its own
+     * backing file and make the next overlay transition fail. */
+    (void)dsys_close(DSYS_STDIN);
+    (void)dsys_close(DSYS_STDOUT);
+    if (das_overlay_open_v1(&das_stage_loader_v1, das_stage_path_v1,
+            das_overlay_manifest_v1, das_overlay_window_v1,
+            DAS_NATIVE_WINDOW_WORDS) != 0)
+        return 1;
+#endif
+    memset(c, 0, sizeof(*c));
+    job.ctx = c;
+    job.outfile_handle = 0;
+#ifdef DAS_NATIVE_STAGE
+    job.argc = argc;
+    job.argv = argv;
+    job.envp = envp;
+    rc = 1;
+    if (das_overlay_call_v1(&das_stage_loader_v1, 5U, &job, &rc) != 0)
+        rc = 1;
+#else
+    c->object_mode = das_object_mode;
+    job.infile = infile;
+    job.outfile = outfile;
+    job.input_format = input_format;
+    job.outfile_handle = 0;
+    if (store_init(c, outfile) != 0)
+        die("cannot create scratch files");
+    if (ir_store_begin(c) != 0) {
+        store_close(c);
+        die("cannot initialize phase stream");
+    }
+    das_note_work(c, 0U);
+#endif
+#ifdef DAS_NATIVE_STAGE
+    {
+        unsigned int stage;
+        for (stage = 0U; stage < 4U && rc == 0; ++stage)
+            if (das_overlay_call_v1(&das_stage_loader_v1, stage, &job, &rc) != 0)
+                rc = 1;
+    }
+#else
+    rc = das_layout_entry_v1(&job);
+    if (rc == 0)
+        rc = das_prepare_entry_v1(&job);
+    if (rc == 0)
+        rc = das_emit_entry_v1(&job);
+    if (rc == 0)
+        rc = das_finish_entry_v1(&job);
+#endif
+    if (job.outfile_handle != 0) {
+        if (fclose(job.outfile_handle) != 0) {
+            perror(job.outfile);
+            rc = 1;
+        }
+        if (rc != 0)
+            remove(job.outfile);
+    }
+    store_close(c);
+#ifdef DAS_NATIVE_STAGE
+    if (das_overlay_close_v1(&das_stage_loader_v1) != 0)
+        rc = 1;
+#endif
+    return rc;
+}
+#endif /* native stage */
+#endif
+#else
 static int assemble_file(const char *infile, const char *outfile,
                          int input_format)
 {
@@ -12589,9 +14332,7 @@ static int assemble_file(const char *infile, const char *outfile,
     c = &local_ctx;
 #endif
     memset(c, 0, sizeof(*c));
-#ifndef DAS_NATIVE
     c->object_mode = das_object_mode;
-#endif
     if (store_init(c, outfile) != 0)
         die("cannot create scratch files");
     if (ir_store_begin(c) != 0) {
@@ -12600,13 +14341,14 @@ static int assemble_file(const char *infile, const char *outfile,
     }
     das_note_work(c, 0U);
     sec = DAS_SEC_TEXT;
+    c->pass1_active = 1;
     memset(&cond, 0, sizeof(cond));
     opt_reset(c);
     if (pass1_file(c, infile, &sec, 0, input_format, &cond, 0U, 0, 0U, 0)
 #if DAS_ENABLE_OPTIMIZER
         || pass1_replay_indexed_xct(c)
 #endif
-        ) {
+        || resolve_forward_assignments(c)) {
         store_close(c);
         return 1;
     }
@@ -12619,9 +14361,15 @@ static int assemble_file(const char *infile, const char *outfile,
     if (c->entry_name[0]) {
         if (!find_sym(c, c->entry_name, &entry_sym))
             die("undefined entry");
+        if (!c->object_mode &&
+            (entry_sym.sec & DAS_SYM_SEC_MASK) >= DAS_SEC_EXT)
+            die("unresolved entry assignment");
         c->entry = sec_base(c, entry_sym.sec & DAS_SYM_SEC_MASK) +
             (unsigned int)(entry_sym.off & DAS_HALF_MASK);
     } else if (find_sym(c, "main", &entry_sym)) {
+        if (!c->object_mode &&
+            (entry_sym.sec & DAS_SYM_SEC_MASK) >= DAS_SEC_EXT)
+            die("unresolved entry assignment");
         c->entry = sec_base(c, entry_sym.sec & DAS_SYM_SEC_MASK) +
             (unsigned int)(entry_sym.off & DAS_HALF_MASK);
     }
@@ -12633,13 +14381,8 @@ static int assemble_file(const char *infile, const char *outfile,
     if (image_words == 0U && c->loc[DAS_SEC_BSS] == 0U)
         die("empty image");
 #endif
-#ifndef DAS_NATIVE
     if (!c->object_mode && image_words != 0U && c->entry >= image_words)
         die("entry outside image");
-#else
-    if (image_words != 0U && c->entry >= image_words)
-        die("entry outside image");
-#endif
     reloc_words = (image_words + 35U) / 36U;
     c->relmap_words = reloc_words;
 #ifdef DAS_NATIVE
@@ -12650,6 +14393,22 @@ static int assemble_file(const char *infile, const char *outfile,
 #ifdef DAS_NATIVE
     native_check_output_size_v1(c);
     relmap = 0;
+    /* The expansion stack has unwound; its scratch file is now dead.
+     * Retain symbols, literals and internal IR for direct replay. */
+    if (fclose(c->rept_spill.file) != 0) {
+        c->rept_spill.file = 0;
+        scratch_remove(c, &c->rept_spill);
+        store_close(c);
+        return 1;
+    }
+    c->rept_spill.file = 0;
+    scratch_remove(c, &c->rept_spill);
+    if (scratch_open(c->object_mode ? &c->obj_reloc_spill :
+            &c->relmap_spill, outfile,
+            c->object_mode ? ".DOR" : ".DRM") != 0) {
+        store_close(c);
+        return 1;
+    }
 #else
     relmap = 0;
     if (!c->object_mode && reloc_words != 0U) {
@@ -12667,13 +14426,16 @@ static int assemble_file(const char *infile, const char *outfile,
         store_close(c);
         return 1;
     }
-#ifndef DAS_NATIVE
     if (c->object_mode)
         rc = output_begin_object(&output, o, c, image_words);
-    else
-#endif
+    else {
         rc = output_begin(&output, o, c->entry, image_words,
                           c->loc[DAS_SEC_BSS], relmap, reloc_words);
+#ifdef DAS_NATIVE
+        if (rc == 0)
+            rc = output_begin_reloc_spill(&output, &c->relmap_spill);
+#endif
+    }
     if (rc != 0) {
         perror(outfile);
         fclose(o);
@@ -12701,11 +14463,9 @@ static int assemble_file(const char *infile, const char *outfile,
         rc = 1;
     }
     if (rc == 0) {
-#ifndef DAS_NATIVE
         if (c->object_mode)
             rc = output_finish_object(&output);
         else
-#endif
             rc = output_finish(&output);
         if (rc != 0)
             perror(outfile);
@@ -12754,18 +14514,18 @@ static int assemble_file(const char *infile, const char *outfile,
     free(relmap);
     free(c->obj_globals);
     free(c->obj_relocs);
-    free(c->set_relocs);
 #endif
     store_close(c);
     return rc;
 }
+#endif /* DAS_NATIVE */
 #endif
 
 #if !defined(DAS_NATIVE) && !defined(DAS_PHASE2_PROGRAM)
 static void usage(void)
 {
     fprintf(stderr,
-        "usage: das [-C] [-B|-K] [-A|-S] [-F] [-P] [-M] [-L out.labels] "
+        "usage: das [-C] [-B|-K] [-A|-S] [-F] [-P] [-M] [-L out.labels] [-T dir] "
         "-O output in.s\n");
 }
 #endif
@@ -12938,6 +14698,8 @@ static int das_main_text(int argc, char **argv)
     const char *out;
     const char *in;
     const char *prog;
+    const char *scratch;
+    struct stat scratch_stat;
     char phasefile[DAS_MAX_LINE * 2U];
     int input_format;
     int pipe_mode;
@@ -12948,6 +14710,7 @@ static int das_main_text(int argc, char **argv)
 
     out = NULL;
     in = NULL;
+    scratch = NULL;
     input_format = DAS_INPUT_AUTO;
     pipe_mode = 0;
     prog = strrchr(argv[0], '/');
@@ -12983,6 +14746,8 @@ static int das_main_text(int argc, char **argv)
             out = argv[++i];
         } else if (strcmp(argv[i], "-O") == 0 && i + 1 < argc) {
             out = argv[++i];
+        } else if (strcmp(argv[i], "-T") == 0 && i + 1 < argc) {
+            scratch = argv[++i];
         } else if (strcmp(argv[i], "-C") == 0) {
             das_object_mode = 1;
         } else if (strcmp(argv[i], "-B") == 0) {
@@ -13013,6 +14778,16 @@ static int das_main_text(int argc, char **argv)
         usage();
         return 1;
     }
+    if (scratch != NULL && setenv("DAS_SCRATCH", scratch, 1) != 0)
+        return 1;
+    scratch = getenv("DAS_SCRATCH");
+    if (scratch != NULL && (!scratch[0] ||
+            stat(scratch, &scratch_stat) != 0 ||
+            !S_ISDIR(scratch_stat.st_mode) ||
+            access(scratch, W_OK | X_OK) != 0)) {
+        fprintf(stderr, "das: invalid scratch directory: %s\n", scratch);
+        return 1;
+    }
     if (das_object_mode && pipe_mode) {
         fprintf(stderr, "das: -P is not supported with -C\n");
         return 1;
@@ -13021,11 +14796,22 @@ static int das_main_text(int argc, char **argv)
         return assemble_file(in, out, input_format);
     if (pipe_mode)
         return run_phase2_pipe_host(argv[0], in, out, input_format);
-    if (phase_path_make(out, phasefile, sizeof(phasefile)) != 0) {
+    if (scratch != NULL) {
+        int fd = host_scratch_create_v1(phasefile, sizeof(phasefile));
+        if (fd < 0) {
+            perror("das: phase scratch");
+            return 1;
+        }
+        if (close(fd) != 0) {
+            (void)remove(phasefile);
+            return 1;
+        }
+    } else if (phase_path_make(out, phasefile, sizeof(phasefile)) != 0) {
         fprintf(stderr, "das: output path is too long for phase scratch\n");
         return 1;
     }
-    (void)remove(phasefile);
+    if (scratch == NULL)
+        (void)remove(phasefile);
     rc = assemble_phase1_file(in, out, phasefile, input_format);
     if (rc != 0) {
         (void)remove(phasefile);
@@ -13042,6 +14828,7 @@ static int das_main_text(int argc, char **argv)
 #endif
 
 #if defined(DAS_NATIVE) || defined(DAS_ARGV_SELFTEST)
+#if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 6
 static int das_counted_sixbit_arg_text(const das_word_t *arg, char *text,
                                        unsigned int cap)
 {
@@ -13068,9 +14855,11 @@ static int das_counted_sixbit_arg_text(const das_word_t *arg, char *text,
     text[n] = 0;
     return 0;
 }
+#endif /* native stage */
 #endif
 
 #ifdef DAS_NATIVE
+#if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 0 || DAS_NATIVE_STAGE == 6
 
 #if defined(DAS_NATIVE_PHASE1_ONLY)
 /* A chained DAS1 atomically replaces itself with DAS2.  No driver or
@@ -13134,10 +14923,38 @@ static int das_phase2_exec(const das_word_t *output_record)
 }
 #endif
 
+#if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 6
+#ifdef DAS_NATIVE_STAGE
+static int das_scratch_error_v1(void)
+{
+    const char *s = "DAS SCRATCH ERROR\n";
+    while (*s)
+        (void)dsys_writechar(DSYS_STDERR, *s++);
+    return 1;
+}
+
+int das_setup_entry_v1(void *arg)
+{
+    struct das_native_job_v1 *job = (struct das_native_job_v1 *)arg;
+    int argc = job->argc;
+    kword_t **argv = job->argv;
+    char *out = job->output_path;
+    char *in = job->input_path;
+    char *scratch = job->scratch_stem;
+    int have_scratch = 0;
+    unsigned int n, j, pid;
+    kword_t packed[DAS_NATIVE_PATH_WORDS];
+    struct vfs_stat st;
+#define DAS_IN_CAP sizeof(job->input_path)
+#define DAS_OUT_CAP sizeof(job->output_path)
+#else
 int das_native_main(int argc, kword_t **argv)
 {
     char out[SYS_RUN_ARG_MAX_CHARS + 1U];
     char in[SYS_RUN_ARG_MAX_CHARS + 1U];
+#define DAS_IN_CAP sizeof(in)
+#define DAS_OUT_CAP sizeof(out)
+#endif
 #if defined(DAS_NATIVE_PHASE1_ONLY)
     char phase[SYS_RUN_PATH_MAX_CHARS + 1U];
     const das_word_t *output_record;
@@ -13157,8 +14974,10 @@ int das_native_main(int argc, kword_t **argv)
      * inherited standard descriptors before opening phase/input/output files;
      * DAIMOS intentionally keeps the per-process descriptor table small.
      */
+#ifndef DAS_NATIVE_STAGE
     (void)dsys_close(DSYS_STDIN);
     (void)dsys_close(DSYS_STDOUT);
+#endif
 
     if (argc <= 0 || argc > (int)SYS_RUN_ARG_MAX || argv == 0)
         return 1;
@@ -13179,13 +14998,20 @@ int das_native_main(int argc, kword_t **argv)
             return 1;
         if (strcmp(argtext, "-O") == 0) {
             if (++i >= argc || das_counted_sixbit_arg_text(
-                    (const das_word_t *)argv[i], out, sizeof(out)) != 0)
+                    (const das_word_t *)argv[i], out, DAS_OUT_CAP) != 0)
                 return 1;
             have_out = 1;
 #if defined(DAS_NATIVE_PHASE1_ONLY)
             output_record = (const das_word_t *)argv[i];
 #endif
 #if !defined(DAS_NATIVE_PHASE2_ONLY)
+#ifdef DAS_NATIVE_STAGE
+        } else if (strcmp(argtext, "-T") == 0) {
+            if (++i >= argc || das_counted_sixbit_arg_text(
+                    argv[i], scratch, sizeof(job->scratch_stem)) != 0)
+                return 1;
+            have_scratch = 1;
+#endif
         } else if (strcmp(argtext, "-B") == 0) {
             das_strict_base = 1;
         } else if (strcmp(argtext, "-K") == 0) {
@@ -13205,7 +15031,7 @@ int das_native_main(int argc, kword_t **argv)
         } else {
             if (argtext[0] == '-')
                 return 1;
-            strcopy(in, argtext, sizeof(in));
+            strcopy(in, argtext, DAS_IN_CAP);
             have_in = 1;
         }
     }
@@ -13213,7 +15039,7 @@ int das_native_main(int argc, kword_t **argv)
     if (!have_out)
         return 1;
     if (!have_in) {
-        if (private_path_make_v1(out, in, sizeof(in), ".D2R") != 0)
+        if (private_path_make_v1(out, in, DAS_IN_CAP, ".D2R") != 0)
             return 1;
         have_in = 1;
     }
@@ -13232,17 +15058,80 @@ int das_native_main(int argc, kword_t **argv)
 #elif defined(DAS_NATIVE_PHASE2_ONLY)
     return assemble_phase2_file(in, out);
 #else
+#ifdef DAS_NATIVE_STAGE
+    if (!have_scratch) {
+        for (j = 0U; job->envp != 0 && j < SYS_RUN_ENV_MAX &&
+                job->envp[j] != 0; ++j) {
+            if (das_counted_sixbit_arg_text(job->envp[j], argtext,
+                    sizeof(argtext)) != 0)
+                return 1;
+            if (strlen(argtext) < 12U || argtext[11] != '=')
+                continue;
+            argtext[11] = 0;
+            if (strcmp(argtext, "DAS_SCRATCH") == 0) {
+                strcopy(scratch, argtext + 12U, sizeof(job->scratch_stem));
+                have_scratch = 1;
+                break;
+            }
+        }
+        if (!have_scratch)
+            strcopy(scratch, "/SCRATCH", sizeof(job->scratch_stem));
+    }
+    n = strlen(scratch);
+    if (n == 0U || n + 9U > KPATH_MAX_CHARS ||
+        das_native_pack_path(scratch, packed) != 0 ||
+        dsys_stat(packed, &st) != 0 || st.type != VFS_TYPE_DIR)
+        return das_scratch_error_v1();
+    pid = (unsigned int)dsys_getpid();
+    if (pid == 0U || pid > DAS_HALF_MASK)
+        return das_scratch_error_v1();
+    if (scratch[n-1U] != '/')
+        scratch[n++] = '/';
+    scratch[n++] = 'D';
+    for (j = 18U; j != 0U; ) {
+        j -= 3U;
+        scratch[n++] = (char)('0' + ((pid >> j) & 7U));
+    }
+    scratch[n] = 0;
+    job->infile = in;
+    job->outfile = out;
+    job->input_format = input_format;
+    job->ctx->object_mode = das_object_mode;
+    if (store_init(job->ctx, scratch) != 0 ||
+        ir_store_begin(job->ctx) != 0)
+        return das_scratch_error_v1();
+    das_note_work(job->ctx, 0U);
+    return 0;
+#else
     return assemble_file(in, out, input_format);
 #endif
+#endif
 }
+#undef DAS_IN_CAP
+#undef DAS_OUT_CAP
+#endif /* native stage */
 
-#ifndef DAS_NO_MAIN
-int main(int argc, kword_t **argv, kword_t **envp)
+#if defined(DAS_NATIVE_STAGE) && DAS_NATIVE_STAGE == 0
+int das_native_main(int argc, kword_t **argv)
 {
-    (void)envp;
-    return das_native_main(argc, argv);
+    return assemble_staged_v2(argc, argv, 0);
 }
 #endif
+
+#ifndef DAS_NO_MAIN
+#if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 0
+int main(int argc, kword_t **argv, kword_t **envp)
+{
+#ifdef DAS_NATIVE_STAGE
+    return assemble_staged_v2(argc, argv, envp);
+#else
+    (void)envp;
+    return das_native_main(argc, argv);
+#endif
+}
+#endif /* native stage */
+#endif
+#endif /* resident native CLI */
 #else
 #ifndef DAS_NO_MAIN
 int main(int argc, char **argv)

@@ -74,7 +74,12 @@ das [-C] [-B OR -K] [-A OR -S] [-F] [-M] [-L OUT.LABELS] -O OUTPUT INPUT
 Important options:
 
 - "-C" emits DOBJ instead of DXR.
-- "-B" restricts instructions to the base PDP-6/KA10 set.
+- "-B" selects the historical DAIMOS integer base profile, not an exact
+  Type 166 ISA validator. It excludes floating point and later CPU
+  mnemonics, retains KA10 JFFO, and requires canonical zero-AC IBP/XCT.
+  Explicit early JRST control-bit combinations remain valid. Named
+  instructions in data expressions and literals obey the same profile;
+  numeric data words are not decoded by the instruction check.
 - "-K" enables the corresponding kernel/I/O instruction mode.
 - Source input is detected automatically. Host DAS accepts ordinary ASCII or
   S6REC source without an input-format option; resident DAS reads the native

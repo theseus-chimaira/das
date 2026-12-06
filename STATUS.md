@@ -1,5 +1,113 @@
 # DAS current status
 
+## 2026-12-06: DAS V4 configurable scratch (native guest PASS)
+
+-T > DAS_SCRATCH > /SCRATCH native default; provider independent,
+short eight-character process-slot names, stable file-kind values
+rather than overlay pointers. Host explicit configuration supported;
+unconfigured host and legacy native phase behavior retained.
+User decision: no MEMFS-specific work, 96K+ profile outside target.
+Setup overlay 1136 TEXT, resident stage 1742 TEXT, linked image
+2472 + BSS 11484 + stack 1024 + origin 16 = 14996, rounded 15360.
+330-word image reduction; strict 15K gate and DXR check pass.
+Clean 5ddb81d3 final guest 13/13 scratch probes, four exact word
+comparisons, cleanup pass. Host configured and fast tests pass.
+TSFS/DTFS, simultaneous jobs, stack/physical V4 trace, fatal
+cleanup and performance open. Native STAT/OPEN is not atomic
+exclusive create. No KCORE change, install or commit.
+Evidence: pdp10-doc/TOOLCHAIN/DAS-SCRATCH-20261206-V4.MD.
+
+## 2026-12-06: DAS overlay V3 (measured disk-backed workload)
+
+Cold SET/EQU and SET-sensitive literal canonicalization cut. Layout/
+prepare/emit/finish/cold TEXT 10271/1905/10379/8562/10004; window
+10512; linked image 2802, BSS 11484, stack 1024, origin 16:
+15326 logical, 15360 rounded. V3 strict 15K user gate, V2 rejected.
+34/34 host cells, 68 byte comparisons; host fast/manual pass.
+Clean DAIMOS 5ddb81d3 /WORK guest: five ordinary and seven
+instrumented assemblies plus independent word comparisons PASS.
+Committed MM traces and actual CPU observer: VM 15360 + u-area
+328 = 15688 direct owner peak; no new MM extent from active slot;
+696 budget remainder. Max observed user stack 753/1024.
+Default /TEMP is MEMFS, prior trace shows 1024-word scratch-related
+chunks; unrestricted physical 16K claim NOT accepted. Need disk
+scratch policy, worst-depth stack, shared/backing/fault attribution
+and performance. No KCORE/config/install/commit, dirty guest open.
+Evidence: pdp10-doc/TOOLCHAIN/DAS-OVERLAY-PHYSICAL-20261206-V3.MD.
+
+## 2026-12-06: DAS native overlay assembler V2 (functional reference)
+
+Five overlay payloads now fit one 11424-word window. Layout/prepare/
+emit/finish/cold TEXT 11292/1903/11280/9068/6390; resident stage
+2076, loader 517. Typed cold calls, resident reader callbacks,
+bounded one-level child and verified parent restore, exit 126 if
+restore fails. Final linked 2802 image + 12395 BSS + 1024 stack +
+16 origin = 16237, rounded 16384. Physical RAM/headroom open.
+make native-overlay-bundle-v2 passes strict packer/relink gate.
+Seven CPU loader cases, 26 host differential cells (52 compares),
+host fast/manual and legacy host loader tests pass. Clean DAIMOS
+5ddb81d3 full guest: five actual assemblies and five word compares
+PASS, including macro/iterator, ASCII7/S6REC, DXR/DOBJ3 and /TEMP.
+Final repo build identical to guest-tested pair. Legacy DAS1 image
++51 (16384, process 18247), direct image +55; not accepted as size
+improvements. Current dirty guest not qualified. No installation,
+KCORE change or commit. Next: physical/stack trace, reserve and speed.
+Evidence: pdp10-doc/TOOLCHAIN/DAS-OVERLAY-ASSEMBLER-20261206-V2.MD.
+
+## 2026-12-06: DAS native stage partition V1 (static split complete)
+
+Resident job/context and four sequential native stages implemented:
+layout/prepare/emit/finish. KCC requires explicit transitive source
+guards; shared resident routines and FILE/state ABI retained. Native
+optimizer-only operand prep removed, layout uses membership tables.
+TEXT 1776 resident, 14098 layout, 1903 prepare, 11643 emit, 1559 finish.
+Linked placeholder resident image/BSS/stack 2410/12747/1024,
+11776 window, 16384 rounded incl origin. No physical headroom claim.
+All four stage DXRs link TEXT-only with zero runtime relocations.
+Packer correctly rejects layout 2322 words beyond capacity.
+26/26 phase/direct/separate-stage host differential cells pass
+(52 byte comparisons), scratch cleanup and host fast suite pass.
+Legacy DAS2 14095 image (-82), DAS1 still 18196 incl stack.
+No actual DAS overlay bundle, guest run, physical peak or deployment.
+Next: cold layout cut, safe continuation/restoration if needed.
+Evidence: pdp10-doc/TOOLCHAIN/DAS-STAGE-PARTITION-20261206-V1.MD.
+
+## 2026-12-06: DAS fixed-address overlay loader V1
+
+Standalone DOVL01 loader and host packer implemented in DAS, no
+KCORE or syscall changes. Fixed logical DLINK addresses, one BSS
+window, checked manifest, streamed short reads, checksum before
+entry publication, resident return/busy guard. Loader TEXT 429
+words, state 5, manifest 4+4 per overlay. Host loader tests and
+6 packer negatives pass. Actual KCC/PDP-6 SIMH test: 6/6 including
+full 7168-word overlay and corrupted/truncated file controls.
+Full clean DAIMOS 5ddb81d3 guest with three overlays and real
+word-file I/O passes STATUS:0, probe image/BSS/stack 804/7169/1024,
+9216 rounded user words including origin. Static extent only.
+Current dirty guest build blocked by DSH 036571 > 036000; gate
+unchanged. Actual DAS segmentation and physical 16K high-water
+remain open. No installation or commit.
+Evidence: pdp10-doc/TOOLCHAIN/DAS-OVERLAY-LOADER-20261206-V1.MD.
+
+## 2026-12-06: DAS single-image reference and static overlay analysis (v1)
+
+Fresh KCC/DLINK build: launcher/DAS1/DAS2 process 1402/18196/15842
+words with 1024 stack. Restore existing native all-in-one path:
+disk-backed relocation and internal IR replay, shared context, DOBJ
+selection, no phase transport. New non-installable make target
+native-single-reference-v1: image/BSS/stack 21147/971/1024 = 23142.
+All four DXR formats validate; 26 mocked-native differential cells
+byte-identical to frozen phase pair, successful scratch cleanup.
+Host fast suite and 24 extended/390 phase1 membership checks pass.
+Fix preexisting host phase1 obj_extended reset guard. Historical
+v1877 policy oracle fails ADJBP identically on baseline/candidate;
+current policy changed in v144. 274 named regions, 919 reference
+edges; layout closure 14979 words, emission 12067, shared 7992.
+Naive complete-layout overlay exceeds 16K even before loader.
+Static data inventory recorded; dynamic lifetimes and physical
+peak open. No overlay loader, guest run, installation or commit.
+Evidence: pdp10-doc/TOOLCHAIN/DAS-SINGLE-IMAGE-OVERLAY-ANALYSIS-20261206-V1.MD.
+
 ## 2026-12-01: 63-character symbol identity (DASIR3)
 
 DAS previously silently truncated labels at 39 characters, causing
