@@ -63,6 +63,9 @@ int das_overlay_open_v1(struct das_overlay_v1 *s, kword_t *path,
             (m[3] & DAS_OVL_HALF_V1))
         goto fail;
     s->fd = fd;
+#ifdef DAS_OVL_STREAM_V2
+    s->cursor = (unsigned int)(m[3] & DAS_OVL_HALF_V1);
+#endif
     return 0;
 fail:
     (void)dsys_close(fd);
@@ -101,23 +104,47 @@ static int overlay_replace_v1(struct das_overlay_v1 *s, unsigned int id)
     r = m + pos;
     total = (unsigned int)(m[3] & DAS_OVL_HALF_V1);
     len = (unsigned int)r[1];
+#ifdef DAS_OVL_STREAM_V2
+    if (r[0] < DAS_OVL_HEADER_V1 + DAS_OVL_RECORD_V1 ||
+#else
     if (r[0] < DAS_OVL_HEADER_V1 + count * DAS_OVL_RECORD_V1 ||
+#endif
         r[0] >= total || r[1] == 0UL ||
         r[1] > (m[2] & DAS_OVL_HALF_V1) ||
         r[1] > total - r[0] || r[2] >= r[1])
         return -1;
+#ifdef DAS_OVL_STREAM_V2
+    /* Inline record precedes its payload. On a contiguous transition
+     * the descriptor already points to the record; no seek needed.
+     * Always recheck the record, even on a repeated child load.
+     * A failed I/O invalidates cursor knowledge, not the old image
+     * until destructive payload reading actually begins. */
+    pos = (unsigned int)r[0] - DAS_OVL_RECORD_V1;
+    i = s->cursor;
+    s->cursor = (unsigned int)DAS_OVL_HALF_V1 + 1U;
+    if (i != pos && dsys_seek(s->fd, (kword_t)pos, SYS_SEEK_SET) != pos)
+        return -1;
+    if (overlay_read_v1(s->fd, disk, DAS_OVL_RECORD_V1) != 0)
+        return -1;
+#else
     if (dsys_seek(s->fd, (kword_t)pos, SYS_SEEK_SET) != pos ||
         overlay_read_v1(s->fd, disk, DAS_OVL_RECORD_V1) != 0)
         return -1;
+#endif
     for (i = 0U; i < DAS_OVL_RECORD_V1; ++i)
         if (disk[i] != r[i])
             return -1;
+#ifndef DAS_OVL_STREAM_V2
     if (dsys_seek(s->fd, r[0], SYS_SEEK_SET) != r[0])
         return -1;
+#endif
     s->active = 0U;
     if (overlay_read_v1(s->fd, s->window, len) != 0 ||
         overlay_checksum_v1(s->window, len) != r[3])
         return -1;
+#ifdef DAS_OVL_STREAM_V2
+    s->cursor = (unsigned int)r[0] + len;
+#endif
     s->active = id + 1U;
     return 0;
 }

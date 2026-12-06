@@ -6,13 +6,13 @@ DOBJ relocatable objects for "DLINK".
 
 Memory consumption is a primary design constraint. Symbols, literals, expanded
 source, and intermediate records use bounded resident caches with scratch-file
-backing. Normal DXR assembly is split into two sequential phases so both large
-phases do not need to remain resident together.
+backing. Native DAS uses one process and one overlay window; the host DXR
+assembler retains two sequential phases.
 
 ## Programs
 
-- "DAS" - public assembler command and phase driver.
-- "DAS2" - private second-phase program used by development builds.
+- "DAS" - public assembler command.
+- "DAS2" - private host second-phase program.
 - "PDP10-DEC-NONE-AS" - compatibility name for "DAS".
 - "DXRCHECK" - validates and inspects DXR files.
 - "DXRCONVERT" - converts DXR images to simulator deposits and paper-tape forms.
@@ -21,47 +21,45 @@ phases do not need to remain resident together.
 
 ## Building
 
-"""SH
-MAKE
-"""
+```sh
+make
+```
 
 Installation uses "PDP10_PREFIX" when it is set, otherwise "PREFIX":
 
-"""SH
-MAKE INSTALL PDP10_PREFIX=/PATH/TO/PDP10-PREFIX
-"""
+```sh
+make install PDP10_PREFIX=/path/to/pdp10-prefix
+```
 
-The DAIMOS-resident public driver and private DAS1/DAS2 images are built from
+The DAIMOS-resident image and matching overlay bundle are built from
 this repository and consumed externally by the DAIMOS boot build:
 
-"""SH
-MAKE NATIVE PDP10_PREFIX=/PATH/TO/PDP10-PREFIX DAIMOS_REPO=/PATH/TO/DAIMOS
-"""
+```sh
+make native PDP10_PREFIX=/path/to/pdp10-prefix DAIMOS_REPO=/path/to/DAIMOS
+```
 
-Host-only POSIX support is selected with "DAS_HOST"; DAIMOS-resident builds
-select "DAS_NATIVE".  The modes are mutually exclusive and one must be chosen.
-The resident driver and both private phases are compiled by KCC.  The native
-profile omits host-only optimizer machinery and phase-2-only decoding work so
-each resident phase remains below the DAIMOS image/process budgets.  All
-resident images use the current DAIMOS CRT0/syscall ABI and are linked by
-DLINK.  See "STATUS.md" for measured phase sizes.
+The native build publishes `das.dxr` and `DOVL02` only after a strict
+15360-word user-extent check and exact manifest relink verification.
+Native V14 requires KCC with the dynamic-frame aggregate-return ABI
+correction (2026-12-06). KCC compiles the resident dispatcher and six overlays. DOVL02 stores
+main overlays in execution order with inline checked records. DLINK links
+them against the current DAIMOS ABI. The native profile omits the
+host-only optimizer. Install the matching pair:
 
-The native installation keeps only the public command on the normal optional
-software PATH:
+- `/OPTION/BASE/EXEC/DAS`
+- `/OPTION/BASE/LIBEXEC/DAS/DOVL02`
 
-"/OPTION/BASE/EXEC/DAS"
+The native DAS1/DAS2 launch chain is no longer installed. Legacy
+`native-driver` and `native-phases` targets are retained only for
+historical reference; they are not the public native build.
 
-The private resident phases are implementation details and live outside the
-command namespace:
+Native scratch selection is `-T directory`, exported `DAS_SCRATCH`,
+then `/SCRATCH`. Work names include the process number and kind.
+Host explicit scratch selection is supported; the default host
+temporary-file policy is unchanged.
 
-"/OPTION/BASE/LIBEXEC/DAS/DAS1"
-"/OPTION/BASE/LIBEXEC/DAS/DAS2"
-
-"DAS.SIXMD" is the authoritative command manual.  Host and native builds both
-validate it with "sixmd-check" before producing assembler binaries.
-
-The current phase images and their memory budgets are documented in
-"STATUS.md".
+`DAS.SIXMD` is the authoritative command manual. Both builds validate
+it with `sixmd-check`. See `STATUS.md` for measured memory and tests.
 
 ## Assembler usage
 
@@ -89,8 +87,8 @@ Important options:
 - "-F" enables the peephole/folding optimizer in host builds.  Resident DAS
   accepts it for command-line compatibility but does not compile the optimizer.
 - "-P" is implemented by the host assembler but is not implemented by the
-  DAIMOS-resident driver.  Resident DAS uses the private file-backed DASIR3
-  phase transport until a measured benefit justifies adding pipe transport.
+  DAIMOS-resident driver.  Resident DAS uses a private file-backed intermediate store within
+  one process; no native EXEC phase chain.
 - "-M" prints assembler memory/work statistics.
 - "-L FILE" writes the label map.
 - "-O FILE" selects the output file.

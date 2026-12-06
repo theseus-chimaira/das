@@ -21,10 +21,8 @@ PDP10_DLINK ?= ${PDP10_PREFIX}/bin/dlink
 NATIVE_DAS ?= ./das
 NATIVE_KCCFLAGS ?= -Pgnu99 -O -x=pdp6 -m=gas
 
-# All resident DAS images use KCC.  The native profile omits the host-only
-# peephole optimizer and phase 1 avoids phase-2-only instruction decoding.
-# Both independently enforced resident image ceilings are strict; the
-# current KCC image sizes still exceed them and need further reduction.
+# Native DAS uses KCC with a resident dispatcher and six overlays.
+# The native profile omits the host-only peephole optimizer.
 SIXMD_CHECK ?= ${PDP10_PREFIX}/bin/sixmd-check
 MANUAL = DAS.SIXMD
 MANUALDIR ?= ${PDP10_PREFIX}/share/daimos/manual
@@ -71,9 +69,10 @@ manual-check: ${MANUAL}
 	@test -x "${SIXMD_CHECK}" || { echo "missing SIXMD validator: ${SIXMD_CHECK}" >&2; exit 1; }
 	${SIXMD_CHECK} ${MANUAL} DAS
 
-native: manual-check native-driver native-phases
+# Public native build: an independently verified matched resident/bundle pair.
+native: manual-check ${NATIVE_BUILD_DIR}/das.dxr ${NATIVE_BUILD_DIR}/DOVL02
 
-native-driver: ${NATIVE_BUILD_DIR}/das.dxr
+native-driver: ${NATIVE_BUILD_DIR}/das-legacy-driver-v1.dxr
 
 native-phases: ${NATIVE_BUILD_DIR}/das1.dxr ${NATIVE_BUILD_DIR}/das2.dxr
 
@@ -94,8 +93,7 @@ ${NATIVE_BUILD_DIR}/das-single-reference-v1.dxr: ${NATIVE_BUILD_DIR}/das-single-
 	${PDP10_DLINK} --daimos-uuo-relax -b 020 -o $@ \
 		-M ${NATIVE_BUILD_DIR}/das-single-reference-v1.map ${NATIVE_COMMON_OBJS} $<
 
-# Standalone resident overlay loader. The current native DAS executable
-# does not yet link it; keep this object available for staged integration.
+# Resident overlay loader, also available independently for SIMH tests.
 .PHONY: native-overlay-loader-v1
 native-overlay-loader-v1: ${NATIVE_BUILD_DIR}/das-overlay-loader-v1.dobj
 
@@ -106,19 +104,28 @@ ${NATIVE_BUILD_DIR}/das-overlay-loader-v1.s: das_overlay_v1.c das_overlay_v1.h $
 ${NATIVE_BUILD_DIR}/das-overlay-loader-v1.dobj: ${NATIVE_BUILD_DIR}/das-overlay-loader-v1.s das
 	${NATIVE_DAS} -F -C -O $@ $<
 
-# Independently linked DAS stages. The experimental bundle has a static 16K gate;
-# actual DAS physical high-water is still a separate acceptance gate.
-NATIVE_OVERLAY_WINDOW ?= 10512
-NATIVE_OVERLAY_DIR ?= ${NATIVE_BUILD_DIR}/overlay-v4-${NATIVE_OVERLAY_WINDOW}
+# DOVL02 uses inline checked records and a known file cursor.
+${NATIVE_BUILD_DIR}/das-overlay-loader-v2.s: das_overlay_v1.c das_overlay_v1.h ${PDP10_KCC}
+	mkdir -p ${NATIVE_BUILD_DIR}
+	${PDP10_KCC} ${NATIVE_KCCFLAGS} ${NATIVE_CPPFLAGS} -DDAS_OVL_STREAM_V2 -S $< -o $@
+
+${NATIVE_BUILD_DIR}/das-overlay-loader-v2.dobj: ${NATIVE_BUILD_DIR}/das-overlay-loader-v2.s das
+	${NATIVE_DAS} -F -C -O $@ $<
+
+# Independently linked native stages; strict 15K user extent gate.
+NATIVE_OVERLAY_WINDOW ?= 10544
+NATIVE_LAYOUT_TAIL_WORDS = 273
+NATIVE_LIVE_TAIL = --live-tail 0:${NATIVE_LAYOUT_TAIL_WORDS} --live-tail 4:${NATIVE_LAYOUT_TAIL_WORDS}
+NATIVE_OVERLAY_DIR ?= ${NATIVE_BUILD_DIR}/overlay-v14-${NATIVE_OVERLAY_WINDOW}-tail${NATIVE_LAYOUT_TAIL_WORDS}
 NATIVE_OVERLAY_NAMES = layout prepare emit finish cold setup
 NATIVE_OVERLAY_OBJS = $(addprefix ${NATIVE_OVERLAY_DIR}/,$(addsuffix -v1.dobj,${NATIVE_OVERLAY_NAMES}))
-NATIVE_OVERLAY_INPUTS = das_native_stage_v1.c das.c das_native_runtime.h das_overlay_v1.h ${PDP10_KCC}
-.PHONY: native-overlay-objects-v4 native-overlay-bundle-v4
-native-overlay-objects-v4: ${NATIVE_OVERLAY_DIR}/resident-pre-v1.dxr ${NATIVE_OVERLAY_OBJS}
+NATIVE_OVERLAY_INPUTS = das_native_stage_v1.c Makefile das.c das_native_runtime.h das_overlay_v1.h ${PDP10_KCC}
+.PHONY: native-overlay-objects-v14 native-overlay-bundle-v14
+native-overlay-objects-v14: ${NATIVE_OVERLAY_DIR}/resident-pre-v1.dxr ${NATIVE_OVERLAY_OBJS}
 
 ${NATIVE_OVERLAY_DIR}/resident-v1.s: ${NATIVE_OVERLAY_INPUTS}
 	mkdir -p ${NATIVE_OVERLAY_DIR}
-	${PDP10_KCC} ${NATIVE_KCCFLAGS} ${NATIVE_CPPFLAGS} -DDAS_NATIVE_STAGE=0 -DDAS_NATIVE_WINDOW_WORDS=${NATIVE_OVERLAY_WINDOW} -S $< -o $@
+	${PDP10_KCC} ${NATIVE_KCCFLAGS} ${NATIVE_CPPFLAGS} -DDAS_OVL_STREAM_V2 -DDAS_NATIVE_STAGE=0 -DDAS_NATIVE_WINDOW_WORDS=${NATIVE_OVERLAY_WINDOW} -DDAS_LAYOUT_TAIL_WORDS=${NATIVE_LAYOUT_TAIL_WORDS} -S $< -o $@
 
 ${NATIVE_OVERLAY_DIR}/layout-v1.s: private STAGE_ID=1
 ${NATIVE_OVERLAY_DIR}/prepare-v1.s: private STAGE_ID=2
@@ -128,7 +135,7 @@ ${NATIVE_OVERLAY_DIR}/cold-v1.s: private STAGE_ID=5
 ${NATIVE_OVERLAY_DIR}/setup-v1.s: private STAGE_ID=6
 $(addprefix ${NATIVE_OVERLAY_DIR}/,$(addsuffix -v1.s,${NATIVE_OVERLAY_NAMES})): ${NATIVE_OVERLAY_DIR}/%-v1.s: ${NATIVE_OVERLAY_INPUTS}
 	mkdir -p ${NATIVE_OVERLAY_DIR}
-	${PDP10_KCC} ${NATIVE_KCCFLAGS} ${NATIVE_CPPFLAGS} -DDAS_NATIVE_STAGE=${STAGE_ID} -S $< -o $@
+	${PDP10_KCC} ${NATIVE_KCCFLAGS} ${NATIVE_CPPFLAGS} -DDAS_OVL_STREAM_V2 -DDAS_NATIVE_STAGE=${STAGE_ID} -DDAS_NATIVE_WINDOW_WORDS=${NATIVE_OVERLAY_WINDOW} -DDAS_LAYOUT_TAIL_WORDS=${NATIVE_LAYOUT_TAIL_WORDS} -S $< -o $@
 	printf '\n\t.entry das_%s_entry_v1\n' '$*' >> $@
 
 ${NATIVE_OVERLAY_DIR}/%-v1.dobj: ${NATIVE_OVERLAY_DIR}/%-v1.s das
@@ -138,29 +145,46 @@ ${NATIVE_OVERLAY_DIR}/placeholder-v1.s: das_overlay_pack_v1.py
 	mkdir -p ${NATIVE_OVERLAY_DIR}
 	python3 $< --placeholder $@ --count 6
 
-${NATIVE_OVERLAY_DIR}/resident-pre-v1.dxr: ${NATIVE_OVERLAY_DIR}/resident-v1.dobj ${NATIVE_BUILD_DIR}/das-overlay-loader-v1.dobj ${NATIVE_OVERLAY_DIR}/placeholder-v1.dobj ${NATIVE_COMMON_OBJS}
+${NATIVE_OVERLAY_DIR}/resident-pre-v1.dxr: ${NATIVE_OVERLAY_DIR}/resident-v1.dobj ${NATIVE_BUILD_DIR}/das-overlay-loader-v2.dobj ${NATIVE_OVERLAY_DIR}/placeholder-v1.dobj ${NATIVE_COMMON_OBJS}
 	${PDP10_DLINK} --daimos-uuo-relax -b 020 -o $@ -M ${NATIVE_OVERLAY_DIR}/resident-pre-v1.map \
-		${NATIVE_COMMON_OBJS} $< ${NATIVE_BUILD_DIR}/das-overlay-loader-v1.dobj ${NATIVE_OVERLAY_DIR}/placeholder-v1.dobj
+		${NATIVE_COMMON_OBJS} $< ${NATIVE_BUILD_DIR}/das-overlay-loader-v2.dobj ${NATIVE_OVERLAY_DIR}/placeholder-v1.dobj
 
-# Every attempt gets a unique directory. A failed gate leaves no published
-# executable/bundle pair. No production installation is performed.
-native-overlay-bundle-v4: native-overlay-objects-v4
-	@set -eu; work=$$(mktemp -d '${NATIVE_OVERLAY_DIR}/bundle-v4.XXXXXX'); \
+# Every attempt gets a unique directory. Verify the pair before publishing
+# either output. The runtime manifest rejects mismatched pairs.
+native-overlay-bundle-v14: native-overlay-objects-v14
+	$(MAKE) publish-native-v14 NATIVE_PUBLISH=0
+
+.PHONY: publish-native-v14
+NATIVE_PUBLISH ?= 1
+# Grouped outputs: either missing member forces a verified relink.
+${NATIVE_BUILD_DIR}/das.dxr ${NATIVE_BUILD_DIR}/DOVL02 &: ${NATIVE_OVERLAY_DIR}/resident-pre-v1.dxr ${NATIVE_OVERLAY_OBJS} das_overlay_pack_v1.py Makefile
+	$(MAKE) publish-native-v14
+
+publish-native-v14:
+	@set -eu; work=$$(mktemp -d '${NATIVE_OVERLAY_DIR}/bundle-v14.XXXXXX'); \
 	ok=0; trap 'if [ "$$ok" = 0 ]; then rm -rf "$$work"; fi' 0; \
 	trap 'exit 1' 1 2 3 15; \
-	python3 das_overlay_pack_v1.py --max-user-words 15360 --capacity ${NATIVE_OVERLAY_WINDOW} \
+	python3 das_overlay_pack_v1.py --max-user-words 15360 --stream-order 5,0,1,2,3,4 ${NATIVE_LIVE_TAIL} --capacity ${NATIVE_OVERLAY_WINDOW} \
 	    --resident-map ${NATIVE_OVERLAY_DIR}/resident-pre-v1.map \
 	    --resident-image ${NATIVE_OVERLAY_DIR}/resident-pre-v1.dxr \
 	    --dlink ${PDP10_DLINK} --out "$$work/overlays" ${NATIVE_OVERLAY_OBJS}; \
-	${NATIVE_DAS} -F -C -O "$$work/manifest-v4.dobj" "$$work/overlays/manifest-v1.s"; \
-	${PDP10_DLINK} --daimos-uuo-relax -b 020 -o "$$work/das-overlay-v4.dxr" \
-	    -M "$$work/das-overlay-v4.map" ${NATIVE_COMMON_OBJS} \
-	    ${NATIVE_OVERLAY_DIR}/resident-v1.dobj ${NATIVE_BUILD_DIR}/das-overlay-loader-v1.dobj \
-	    "$$work/manifest-v4.dobj"; \
-	python3 das_overlay_pack_v1.py --max-user-words 15360 --verify-bundle "$$work/overlays/DOVL01" \
+	${NATIVE_DAS} -F -C -O "$$work/manifest-v14.dobj" "$$work/overlays/manifest-v1.s"; \
+	${PDP10_DLINK} --daimos-uuo-relax -b 020 -o "$$work/das-overlay-v14.dxr" \
+	    -M "$$work/das-overlay-v14.map" ${NATIVE_COMMON_OBJS} \
+	    ${NATIVE_OVERLAY_DIR}/resident-v1.dobj ${NATIVE_BUILD_DIR}/das-overlay-loader-v2.dobj \
+	    "$$work/manifest-v14.dobj"; \
+	python3 das_overlay_pack_v1.py --max-user-words 15360 --stream-order 5,0,1,2,3,4 ${NATIVE_LIVE_TAIL} --verify-bundle "$$work/overlays/DOVL02" \
 	    --resident-map ${NATIVE_OVERLAY_DIR}/resident-pre-v1.map \
 	    --resident-image ${NATIVE_OVERLAY_DIR}/resident-pre-v1.dxr \
-	    --final-map "$$work/das-overlay-v4.map" --final-image "$$work/das-overlay-v4.dxr"; \
+	    --final-map "$$work/das-overlay-v14.map" --final-image "$$work/das-overlay-v14.dxr"; \
+	if [ "${NATIVE_PUBLISH}" = 1 ]; then \
+	    cp "$$work/das-overlay-v14.dxr" "$$work/das.dxr"; \
+	    cp "$$work/overlays/DOVL02" "$$work/DOVL02"; \
+	    cp "$$work/das-overlay-v14.map" "$$work/das-v14.map"; \
+	    mv "$$work/das-v14.map" "${NATIVE_BUILD_DIR}/das-v14.map"; \
+	    mv "$$work/DOVL02" "${NATIVE_BUILD_DIR}/DOVL02"; \
+	    mv "$$work/das.dxr" "${NATIVE_BUILD_DIR}/das.dxr"; \
+	fi; \
 	ok=1; printf 'DAS overlay reference: %s\n' "$$work"
 
 ${NATIVE_BUILD_DIR}/das-driver-v1.s: das_native_driver.c ${PDP10_KCC}
@@ -196,7 +220,7 @@ ${NATIVE_BUILD_DIR}/syscall-helpers-v1.dobj: ${DAIMOS_REPO}/userland/libc/syscal
 	mkdir -p ${NATIVE_BUILD_DIR}
 	${NATIVE_DAS} -F -C -O $@ $<
 
-${NATIVE_BUILD_DIR}/das.dxr: ${NATIVE_BUILD_DIR}/das-driver-v1.dobj ${NATIVE_COMMON_OBJS}
+${NATIVE_BUILD_DIR}/das-legacy-driver-v1.dxr: ${NATIVE_BUILD_DIR}/das-driver-v1.dobj ${NATIVE_COMMON_OBJS}
 	${PDP10_DLINK} --daimos-uuo-relax -b 020 -o $@ \
 		-M ${NATIVE_BUILD_DIR}/das-v1.map ${NATIVE_COMMON_OBJS} \
 		${NATIVE_BUILD_DIR}/das-driver-v1.dobj
@@ -243,14 +267,14 @@ help:
 	@echo ""
 	@echo "  make            build host tools"
 	@echo "  make install    install host tools"
-	@echo "  make native     build native DAS, DAS1 and DAS2 DXR images"
+	@echo "  make native     build native DAS and matching DOVL02 bundle"
 	@echo "  make manual-check validate the authoritative SIXMD manual"
-	@echo "  make native-driver build the public native DAS phase driver"
-	@echo "  make native-phases build private native DAS1/DAS2 images"
+	@echo "  make native-driver build legacy native phase driver (reference only)"
+	@echo "  make native-phases build legacy DAS1/DAS2 images (reference only)"
 	@echo "  make native-single-reference-v1  build oversized, non-installable overlay reference"
 	@echo "  make native-overlay-loader-v1    build the standalone resident loader object"
-	@echo "  make native-overlay-objects-v4   build non-installable DAS stage objects"
-	@echo "  make native-overlay-bundle-v4    build and verify experimental DAS/DOVL01"
+	@echo "  make native-overlay-objects-v14   build non-installable DAS stage objects"
+	@echo "  make native-overlay-bundle-v14    build and verify a separate DAS/DOVL02 pair"
 	@echo "  make uninstall  remove installed host tools"
 	@echo "  make clean      remove generated files"
 	@echo ""

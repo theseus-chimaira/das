@@ -75,7 +75,11 @@ typedef struct das_native_file {
     int used;
 } FILE;
 
+#ifdef DAS_NATIVE_STAGE
+#define DAS_NATIVE_FILE_SLOTS 13U
+#else
 #define DAS_NATIVE_FILE_SLOTS 12U
+#endif
 /* All stage modules use the resident FILE table. No FILE object may
  * have overlay lifetime, even when opened by a stage. */
 #if defined(DAS_NATIVE_STAGE) && DAS_NATIVE_STAGE != 0

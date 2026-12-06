@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build a DOVL01 bundle and its trusted resident manifest assembly.
+"""Build a DOVL01/DOVL02 bundle and its trusted resident manifest assembly.
 
 Link the resident image first with an equally sized placeholder manifest.
 Link every overlay at the exported window address against the resident
@@ -15,6 +15,7 @@ import subprocess
 MASK = (1 << 36) - 1
 HALF = (1 << 18) - 1
 MAGIC = 0o445766542021
+STREAM_MAGIC = 0o445766542022
 DXR = 0o447062
 TX2 = 0o647022
 HEADER = 4
@@ -92,13 +93,35 @@ def resident_layout(image, symbols, capacity, count, max_user_words):
     return v, manifest, rounded
 
 
+def live_tail_limits(args, count, capacity):
+    limits = {}
+    for spec in args.live_tail:
+        try:
+            index, reserve = map(int, spec.split(":"))
+        except ValueError as exc:
+            raise ValueError("live tail requires index:words") from exc
+        if not 0 <= index < count or not 0 < reserve < capacity or index in limits:
+            raise ValueError("invalid or duplicate live tail reservation")
+        limits[index] = capacity - reserve
+    return limits
+
+
+def stream_order(args, count):
+    if args.stream_order is None:
+        return None
+    order = [int(x) for x in args.stream_order.split(",")]
+    if sorted(order) != list(range(count)):
+        raise ValueError("stream order must be a permutation of overlay IDs")
+    return order
+
+
 def verify(args):
     old_map = read_map(args.resident_map)
     new_map = read_map(args.final_map)
     if old_map != new_map:
         raise ValueError("resident symbols moved after manifest replacement")
     bundle = words(args.verify_bundle)
-    if len(bundle) < HEADER or bundle[0] != MAGIC:
+    if len(bundle) < HEADER or bundle[0] not in (MAGIC, STREAM_MAGIC):
         raise ValueError("invalid bundle")
     count, total = bundle[3] >> 18, bundle[3] & HALF
     capacity = bundle[2] & HALF
@@ -108,16 +131,25 @@ def verify(args):
     end = HEADER + count * RECORD
     if end >= total:
         raise ValueError("invalid bundle directory")
-    pos = end
-    for idx in range(count):
-        off, size, entry, check = bundle[HEADER + idx * RECORD:
-                                         HEADER + (idx + 1) * RECORD]
-        if (off != pos or not 0 < size <= capacity or entry >= size or
-                off + size > total or checksum(bundle[off:off+size]) != check):
+    limits = live_tail_limits(args, count, capacity)
+    order = stream_order(args, count)
+    if (order is not None) != (bundle[0] == STREAM_MAGIC):
+        raise ValueError("bundle version does not match stream order")
+    directory = [None] * count
+    pos = HEADER if order is not None else end
+    for idx in order if order is not None else range(count):
+        rec = pos if order is not None else HEADER + idx * RECORD
+        off, size, entry, check = bundle[rec:rec+RECORD]
+        expected = pos + RECORD if order is not None else pos
+        if (off != expected or not 0 < size <= limits.get(idx, capacity) or
+                entry >= size or off + size > total or
+                checksum(bundle[off:off+size]) != check):
             raise ValueError("invalid bundle extent or checksum")
-        pos += size
+        directory[idx] = bundle[rec:rec+RECORD]
+        pos = off + size
     if pos != total:
         raise ValueError("unexpected bundle tail")
+    manifest = bundle[:HEADER] + [v for rec in directory for v in rec]
     old, start, rounded = resident_layout(args.resident_image, old_map,
                                           capacity, count, args.max_user_words)
     new, final_start, final_rounded = resident_layout(args.final_image,
@@ -125,10 +157,11 @@ def verify(args):
     start += 3
     if (final_start != start - 3 or rounded != final_rounded or
             len(old) != len(new) or any(old[start:start+end]) or
-            new[start:start+end] != bundle[:end] or
+            new[start:start+end] != manifest or
             old[:start] != new[:start] or old[start+end:] != new[start+end:]):
         raise ValueError("resident relink changed more than manifest words")
-    print(f"DOVL01 resident verified: rounded user extent {rounded} words")
+    name = "DOVL02" if order is not None else "DOVL01"
+    print(f"{name} resident verified: rounded user extent {rounded} words")
 
 
 def build(args):
@@ -142,9 +175,11 @@ def build(args):
         raise ValueError("overlay window exceeds logical limit")
     resident_layout(args.resident_image, symbols, cap, count, args.max_user_words)
     args.out.mkdir(parents=True, exist_ok=False)
-    images = []
-    directory = []
-    offset = HEADER + count * RECORD
+    limits = live_tail_limits(args, count, cap)
+    order = stream_order(args, count)
+    payloads = []
+    entries = []
+
     for idx, obj in enumerate(args.objects):
         target = args.out / f"overlay-{idx}-v1.dxr"
         # Link from the object, rather than trusting a DXR whose original
@@ -158,27 +193,42 @@ def build(args):
             raise ValueError("bad linked DXR2")
         length, bss = v[1] >> 18, v[1] & 0o77777
         entry = v[0] & HALF
-        if not 0 < length <= cap:
-            raise ValueError(f"{obj}: overlay length {length} outside window capacity {cap}")
+        if not 0 < length <= limits.get(idx, cap):
+            raise ValueError(f"{obj}: overlay length {length} exceeds allowed {limits.get(idx, cap)} (live tail)")
         if (entry >= length or bss or
                 v[2] != ((length << 18) | TX2) or
                 len(v) != 3 + length + (length + 35) // 36 or
                 any(v[3 + length:])):
             raise ValueError("overlay must contain fixed-base TEXT only")
         image = v[3:3 + length]
-        directory += [offset, length, entry, checksum(image)]
+        payloads.append(image)
+        entries.append(entry)
+    directory = [None] * count
+    images = []
+    offset = HEADER if order is not None else HEADER + count * RECORD
+    for idx in order if order is not None else range(count):
+        image = payloads[idx]
+        if order is not None:
+            offset += RECORD
+        rec = [offset, len(image), entries[idx], checksum(image)]
+        directory[idx] = rec
+        if order is not None:
+            images += rec
         images += image
-        offset += length
+        offset += len(image)
+    directory = [v for rec in directory for v in rec]
     if offset > HALF:
         raise ValueError("bundle too large for v1")
     digest = hashlib.sha256(args.resident_map.read_bytes() +
                             pack(directory + images)).digest()
     identity = int.from_bytes(digest[:5], "big") & MASK
-    manifest = [MAGIC, identity, (base << 18) | cap,
+    manifest = [STREAM_MAGIC if order is not None else MAGIC, identity, (base << 18) | cap,
                 (count << 18) | offset] + directory
-    (args.out / "DOVL01").write_bytes(pack(manifest + images))
+    name = "DOVL02" if order is not None else "DOVL01"
+    (args.out / name).write_bytes(pack(
+        (manifest[:HEADER] if order is not None else manifest) + images))
     write_manifest(args.out / "manifest-v1.s", manifest)
-    print(f"DOVL01: base={base:06o} capacity={cap} "
+    print(f"{name}: base={base:06o} capacity={cap} "
           f"overlays={count} file_words={offset} identity={identity:012o}")
 
 
@@ -192,6 +242,10 @@ def main():
     p.add_argument("--final-map", type=Path)
     p.add_argument("--final-image", type=Path)
     p.add_argument("--capacity", type=int)
+    p.add_argument("--stream-order",
+                   help="DOVL02 physical payload order as comma-separated logical IDs")
+    p.add_argument("--live-tail", action="append", default=[], metavar="INDEX:WORDS",
+                   help="reserve a live tail for this overlay and verify its payload bound")
     p.add_argument("--max-user-words", type=int, default=16384)
     p.add_argument("--dlink", type=Path)
     p.add_argument("--out", type=Path)

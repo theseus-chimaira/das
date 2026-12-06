@@ -29,7 +29,7 @@ disk usage is secondary. Do not trade correctness for smaller images.
 
 ## P1 - One native DAS image with overlays (architectural decision)
 
-- [ ] Replace the native launcher -> DAS1 -> DAS2 EXEC chain with one
+- [x] Replace the native launcher -> DAS1 -> DAS2 EXEC chain with one
   DAS process, one persistent assembly context and one bounded overlay
   window. No resident helper process, secondary full VM or phase EXEC.
   Distinguish a single program phase from a single source pass: preserve
@@ -96,9 +96,9 @@ disk usage is secondary. Do not trade correctness for smaller images.
   fail; no silent fallback. Host explicit -T/ENV support uses exclusive
   mkstemp; unconfigured host cross-tool behavior remains unchanged.
   The legacy native phase pair is unchanged. V4 15K static gate passes.
-- [ ] Qualify V4 scratch on read-only TSFS-root with independent writable
-  flat DTFS media (TAPE_AUX=none, TAPE_TMPFS=0), and actual concurrent
-  native jobs, failure cleanup and backing lifetime. Existing files are
+- [ ] Separate optional filesystem qualification (excluded from SIMH/D6FS
+  end acceptance by user): read-only TSFS-root with independent writable
+  flat DTFS media (TAPE_AUX=none, TAPE_TMPFS=0). Existing files are
   refused; native OPEN has no atomic exclusive-create flag, so the
   process-slot naming scheme is not an adversarial race guarantee.
   No separate MEMFS policy or tests: user decision, 2026-12-06,
@@ -109,9 +109,12 @@ disk usage is secondary. Do not trade correctness for smaller images.
   This cannot imply unlimited source/symbol capacity under 16K.
   A read-only-only system still needs a writable output destination to
   persist an object. Do not add a writable TSFS-root dependency.
-- [ ] Stress maximum include/macro/repetition depth, stack and failures;
-  preserve supported limits. Measure actual overlay reload frequency,
-  disk words and CPU/runtime against reference; reduce hot reload costs.
+- [x] V5 iterative expansion: SIMH maximum include/macro/repetition
+  depth, combined 8+8+8, eight iterators, 18 conditionals, controlled
+  limit errors, ASCII7/SIXBIT reader resumption, scratch cleanup and
+  concurrent native jobs pass. Preserve supported limits.
+- [ ] Performance follow-up (not overlay acceptance): measure reload
+  frequency, disk words and CPU/runtime; reduce hot reload costs.
 - [ ] Candidate overlays: source reader/expansion/layout; expression and
   instruction encoding; fixup/relocation and output finalization; optional
   optimizer; later dialect-specific syntax. Split further only if maps
@@ -157,40 +160,353 @@ disk usage is secondary. Do not trade correctness for smaller images.
   traces, adversarial preemption, nested transitions, maximum stack,
   malformed overlay and low-memory/IO failure cases. Keep old phase
   ceilings (034000/031000) for the historical build until retired.
-- [ ] Acceptance: native GAS output and diagnostics equivalent to the
-  frozen reference; both DXR and DOBJ paths pass; no transition exceeds
-  040000 words. Record switch count, loaded words, scratch I/O, CPU
-  instructions/time and runtime against the baseline. Avoid loading an
-  overlay for every source statement. Optimize batching and locality.
-- [ ] Only after acceptance, remove the native DAS1/DAS2 installation
-  and private EXEC launch markers. Retire DASIR3 as an inter-program
-  protocol; retain/revise versioned internal spill records if useful.
-  Native phase-pipe work is superseded, not a new task. Keep host
-  compatibility while GCC/KCC callers and tests still require it.
+- [x] Scoped end acceptance (SIMH/D6FS only): V5 48/48 plain stress,
+  63/63 observed stress, 25/25 observed regression, 28/28 installed
+  command probes. Seven actual target loader fault cases also pass.
+  53 observed process exits: VM 15360, U-area 328, direct owned peak
+  15688, max stack 778/1024, no bad observation. Combined maximum
+  8 INCLUDE + 8 REPT + 8 macro levels passes exact word comparison.
+  Source/manifest match verified; no TSFS/DTFS, MEMFS or non-SIMH
+  qualification requested. See DAS-OVERLAY-ACCEPTANCE-20261206-V5.MD.
+- [x] Make native publishes the verified DAS image and DOVL01 pair.
+  DAIMOS D6FS boot packaging no longer installs DAS1/DAS2. The normal
+  DAS command and installed bundle passed on clean 5ddb81d3.
+  Host DAS/DAS2 and explicitly legacy native reference targets remain.
+  Private EXEC markers are unused by the installed native build.
+- [ ] Future maintenance: migrate historical phase-specific test
+  runners and remove legacy native reference sources/targets after
+  dependent historical tests no longer need them; retain host DAS2.
+  General compaction/swap, arbitrary bundle mutation, low-memory
+  startup/transient/shared attribution and exhaustive failure cleanup
+  are separate unqualified cases, not claims of the scoped acceptance.
+  Recheck the current DAIMOS tree after concurrent DSH work settles.
 
-## P2 - Compact shared assembler core
+## P2 - Compact shared assembler core (historical findings)
 
-- [ ] Preserve the bounded disk-backed symbol/cache, macro/literal and
-  relocation stores. Study MIDAS compact records/overlay lifetimes,
-  MACRO-10 packed opcode tables and FAIL fixup chains. Do not import
-  historical code without checking its license.
-- [ ] Measure packing 63 ASCII characters into 13 five-character 7-bit
-  words instead of 16 four-character slots in private symbol records
-  (19 -> 16 words including 3 metadata words). Preserve exact spelling,
-  comparisons, hashing and all boundary checks. Evaluate compact short
-  names with exact long-name fallback; no six-character truncation.
-- [ ] Minimize duplicate directive/operand decoding, tables, stack frames,
-  line buffers, diagnostics and runtime routines. Use lifetime-based
-  arena reuse; measure actual linked PDP-6 words, not C source length.
-- [ ] Evaluate one-source-pass forward fixup lists, deferred expressions
-  and scratch-locality improvements against baseline. Preserve section
-  layout, literal allocation, relocation, mutable SET values and safe
-  optimizer spans. Reject experiments only after checking whether the
-  underlying algorithm or its implementation is at fault.
-- [ ] Move the existing optimizer into an optional overlay if its
-  measured working set permits. Native -F must not become an active
-  option until native equivalence and RAM gates pass. Keep opt-out and
-  compare target semantics (flags, skip paths, memory and relocation).
+Basis: both completed static historical comparisons, not measured historical
+RAM or speed benchmarks. Retain the accepted V5 native SIMH/D6FS baseline:
+2476 image + 11775 BSS + 1024 stack + 16 origin = 15291 logical words;
+15360 allocated user words + 328 U-area = 15688 directly owned words.
+V6 reuses layout/output storage and the protected overlay tail:
+2476 image + 11479 BSS + 1024 stack + 16 origin = 14995 logical
+words (-296 vs V5), still 15360 allocated user words and 15688 direct
+owned words. V7 packs expansion headers, moves include work storage
+into the protected tail and shares packed record buffers: 2476 image +
+11201 BSS + 1024 stack + 16 origin = 14717 logical words (-278 vs V6,
+-574 vs V5), allocated VM and directly owned peak unchanged.
+V8 introduces streaming DOVL02: image 2483 + BSS 11201 + stack
+1024 + origin 16 = 14724 logical words (+7 vs V7), physical unchanged.
+The next useful allocation boundary is 14336 user words:
+V10 logical extent 14649 (-75), V11 14617 (-32); save another 281 logical words with the same stack reservation
+and ABI. This is an experimental milestone, not a new hard requirement. Keep
+the 16K physical limit. A smaller scratch file or TEXT section alone
+does not prove a smaller allocated process.
+
+### P2.1 - Overlay working set and phase-live storage (RAM first)
+
+- [x] V11 stack lifetime reduction: share packed literal append
+  buffer after lookup, reuse SET token/result storage, shorten bounded
+  snapshot name, resolve SET symbols in place. Local frames
+  add_lit_text 132 -> 68, literal_canonicalize 95 -> 57,
+  set_snapshot_lookup 17 -> 5. Window 10400 -> 10368.
+  Logical extent 14617 (-32), directly owned peak 15688.
+  63/63 observed stress, 21/21 observed regression; 36 observed
+  exits, stress max 643, SETMIX/SETTEXT 673, FORWARD max 772.
+  Exact final pair. See DAS-STACK-LIFETIME-20261206-V11.MD.
+- [x] KCC dynamic-frame aggregate result ABI bug found by V12:
+  fixed caller result slots and callee hidden argument addresses
+  use AC14, not dynamic AC17. Eight pinned old negative controls,
+  eight corrected optimized/unoptimized probes PASS in SIMH/D6FS.
+  Corrected KCC source and byte-identical qualified host build selected for release.
+  See KCC-VLA-AGGREGATE-RETURN-20261206-V1.MD.
+- [x] P0 expression correctness blocker fixed in V12-V14: V10/V11 recursive parser
+  overflows at eight parentheses. V12 bounded pending-stack parser
+  passes 18/18 deep expression and 21/21 regular probes with fixed
+  private KCC. Initial old-compiler V12 fails illegal UUO; fixed
+  compiler is required, not a DAS workaround. Subsequent isolated
+  candidate-v5 splits VLA allocation from fixed evaluation, uses
+  native 9-bit scratch lanes, avoids an extra unpacked lookup
+  symbol and directly evaluates immutable expression text.
+  Build-v10 window 10528, layout 10151, cold 10133, emit 10512;
+  logical 14777, physical direct peak 15688. Deep expressions
+  18/18 and independent 86-value mixed arithmetic 2/2 pass;
+  FORWARD observed 718 stack words; final regular regression 21/21,
+  stress 63/63 PASS, 104/104 total, 46 observed exits.
+  V12 candidate qualified. See DAS-EXPRESSION-PARSER-20261206-V12.MD.
+  V14 is the selected standard build, requiring corrected KCC.
+  Evidence: /home/theseus/tmp/das-stack-20261206-v1.tuIWyp.
+  Preserve all source limits, relocation semantics, cleanup,
+  single window, exact file checks and sequential overlay goals.
+  No ABI/KCORE change.
+- [x] V13 qualified isolated state compaction: 25 expansion frames
+  175 -> 125 words, 64 bucket heads -> 32 packed halfword pairs,
+  remove unused cache index and counters, reuse frame array for
+  literal input after layout, fixed aggregate symbol copy.
+  BSS -126, image -17, logical 14634, VM 15360, direct peak 15688.
+  104/104 SIMH/D6FS, 46 exits, max stack 727, runtime growth 675.
+  Preserve all 64 buckets and seven cache entries. Short-array
+  alternative failed code size gate; no gate relaxation.
+  See DAS-COMPACT-FRAMES-20261206-V13.MD.
+- [x] V14 qualified isolated SIXBIT path / buffer lifetime reuse:
+  eight include paths 208 -> 144, protected tail 273 incl record
+  and include buffer, resident record removed, union +3,
+  source/IR line reused for finish literal input. No extra
+  scratch I/O or cold dispatch. Window +16 (10544), logical
+  14588 (-46 vs V13), physical peak unchanged 15688. 114/114
+  SIMH/D6FS, 51 exits, ordinary stack max 726, runtime growth 674.
+  Startup env 0/4/8/12/16 max records all pass, stack high-water
+  705/782/858/934/1010. See DAS-SIXBIT-PATH-LIFETIME-20261206-V14.MD.
+- [x] V14 release selected with the corrected host KCC; clean
+  rebuilt compiler and DAS/DOVL02 byte-identical to the qualified
+  binaries. Native compiler bootstrap/KGEN qualification and
+  wider ABI replay remain separate tasks; do not claim these
+  from the scoped host compiler and DAS tests.
+- [ ] Replace the proposed fixed 768 total reserve with a general
+  per-image runtime-stack reserve plus actual validated startup
+  words. V14 measured 674 runtime growth; investigate 704 as a
+  provisional target (30 measured words headroom), and reduce
+  high-water further where possible. Startup alone can use 336
+  words in a valid measured DAS invocation, theoretical RUN
+  maximum 762. Existing fixed 1024 permits measured high 1010,
+  but fixed 768 would fail. Preserve language and RUN/EXEC limits.
+  V14 image+BSS+origin 13564; normal 31 startup +704 runtime
+  yields 14299 logical -> 14336 VM, direct owned peak would
+  be 14664. Long environment 336+704 yields 14604 -> 15360 VM.
+  Theoretical 762+704 yields 15030 -> 15360. No achieved
+  physical saving until new allocation is implemented/measured.
+  Investigate versioned executable metadata, exact startup
+  admission, persistent startup-base/VM-floor state, RUN/EXEC
+  transactional failure, monitorfs, swap/reload and resize.
+  Do not globally lower stack or overwrite startup records.
+  DXR base header has no spare RH flags; TX2 has text count
+  and mutable-compression bit. No repurposing valid bits.
+  SIMH/D6FS only; max valid argv/env, expression/expansion
+  combinations, concurrency, error cleanup and bounds required.
+
+- [x] V6 first lifetime reuse: overlay tail 208 words protected in
+  layout and cold leaf, holds eight include paths; main path remains
+  in job. The 64-word output queue reuses the 400-word expansion
+  array after layout returns. Packer build and verify enforce the
+  protected tail extent. BSS -296; no physical allocation reduction
+  yet. SIMH/D6FS 63/63 stress, 28/28 installed regression, 28/28
+  poison-variant regression, two overlap refusals. Fourteen
+  observed exits, peak 15688, stack 778/1024. Final published pair
+  matches tested bytes; host DAS unchanged. See
+  DAS-LIFETIME-REUSE-20261206-V6.MD.
+- [x] V7 packs seven bounded frame header fields into one word;
+  400 -> 250 words for 25 frames, full-width scratch offsets.
+  Moves 64-word include work buffer into 272-word protected tail.
+  Word-aligned path indexing keeps layout below the tail limit.
+  Shares 65-word repetition/IR record with 64-word literal/phase
+  buffer (synchronous pack/write or read/unpack lifetimes), not
+  with output. BSS -278. SIMH/D6FS 63/63 stress, 28/28 installed
+  regression and 9/9 additional packed/mixed regression. 18
+  observed exits, max stack 778 and direct peak 15688. Final pair
+  byte-identical to candidate. See DAS-COMPACT-FRAMES-20261206-V7.MD.
+- [ ] Reduce largest overlay payloads and tail reservation together.
+  V7 layout 10120 + tail 272 = 10392, cold 10004 + tail 272 = 10276,
+  emit 10379. Window 10400. If all remaining savings came from the
+  window, it would need to reach 10012 (layout/cold <=9740, emit
+  <=10012). Use measured named-region inventory to prioritize
+  shared parser/dispatch and literal-record work. Additional
+  compact symbol/cache/halfword-head experiments may lower the
+  required window reduction.
+- [ ] Toolchain coordination: old installed host DAS/DAS2 can
+  generate wrong SIXBIT padding after the terminating NUL.
+  Already fixed in source at 8b6bd4c; V6/V7 native and rebuilt
+  matched host pair agree. Use frozen current host pairs for
+  new independent oracles. Shared prefix replacement requires
+  coordination with ongoing GCC/DSH work, not an unreviewed install.
+- [x] V8 DOVL02 sequential format: physical order setup(5), layout(0),
+  prepare(1), emit(2), finish(3), optional cold(4). Inline checked
+  records eliminate separate directory seeks; cursor skips contiguous
+  positioning. All prior per-load record and payload checks retained,
+  exact length checked at open. 63/63 stress, 21/21 installed regression,
+  13/13 measured guest probes, eight loader fault tests and four packer
+  negatives pass. Six paired workloads: seeks 442 -> 200, backwards
+  218 -> 100, payload loads 218 unchanged, read calls 16702 and total
+  bundle words read 2086965 unchanged. Peak 15688, max stack 778.
+  Seven logical words added, no extra physical allocation. See
+  DAS-OVERLAY-STREAM-20261206-V8.MD.
+- [x] V9 fuses native macro preparation and materialization in cold
+  operation 7 (old operation 8 retired). Depth and recursion checked
+  before preparation, valid label and source-order behavior unchanged.
+  Layout 10120 -> 10063, cold 10004 -> 10020, emit 10379 unchanged.
+  Logical 14724 and direct peak 15688 unchanged. Six paired workloads:
+  cold calls 94 -> 79, loads 218 -> 188, seeks 200 -> 170,
+  reads 16702 -> 14209, words 2086965 -> 1781803.
+  Both traced suites 13/13, V9 stress 63/63, stack max 777/1024
+  in six observed exits. Final native pair exact, host unchanged.
+  See DAS-MACRO-BATCH-20261206-V9.MD.
+- [x] V10 prepares IRP/IRPC value records in one cold call;
+  layout consumes the contiguous range with one header read per
+  value, no per-value cold dispatch. Removes 3 frame words x 25.
+  Layout 10015, cold 10001, emit 10379. BSS 11126, logical 14649,
+  directly owned peak 15688, observed stack 775/1024.
+  Six paired workloads: cold 79 -> 59, loads 188 -> 148,
+  seeks 170 -> 130, reads 14209 -> 11009, words 1781803 -> 1376078.
+  V10 13/13 trace, 63/63 stress, 11/11 edge cases; V9 edge 11/11.
+  Exact final pair. See DAS-ITERATOR-BATCH-20261206-V10.MD.
+- [ ] Reduce repeated iterator substitution (op 9), fuse capture/spec
+  only where raw body/source ordering and name visibility are safe.
+  Preparsed values are bounded disk records, not an extra RAM cache.
+  Keep all limits, quotes, empty fields and error cleanup.
+- [ ] Revisit symbol-free literal fast path: first experiment correctly
+  uses absence of any name-start byte as sufficient condition for
+  identity canonicalization, but emit 10406 exceeds window 10400 by
+  six words. Preserve full canonicalizer when replacements can shrink
+  output. No gate relaxation; compact implementation and target tests
+  still required. Evidence in V9 experiment directory.
+- [ ] Shrink window/tail plus resident code together: V9 layout
+  10063+272=10335, cold 10020+272=10292, emit 10379. V10 still needs
+  313 logical words for next 1K physical allocation step.
+  Consider larger bounded direct read requests (currently <=128 words)
+  after examining provider locking, mapped user ranges, short reads,
+  latency and concurrency. Measure actual calls, not hypothetical
+  tape motion. Preserve exact length, record, checksum and destructive
+  failure checks. SIMH/D6FS only. Use frozen V9 and io-observer-v3.py;
+  measure cold IDs, loads, seeks, reads, actual words and rounded RAM,
+  plus maximum nesting and large input workloads.
+- [ ] MIDAS X35/458: audit MACTAB initialization reuse, INITS moving
+  table regions and PS1/PS2 sharing ASSEM1. Apply lifetime analysis to
+  actual V5 resident storage, not merely the old phase executables.
+  In particular the 400-word expansion frames and include paths are
+  layout-only candidates for reuse by emission/finalization. Examine
+  macro record buffers, symbol/literal caches, setup-only data and
+  parser temporaries. Keep state needed across cold child transitions
+  resident and preserve caller/return liveness. Never alias pending
+  output with an input/phase-line buffer; previous corruption proves
+  these lifetimes overlap. Prove nonoverlap and poison retired regions
+  in SIMH tests before accepting a shared arena.
+- [ ] Share parser, expression, directive and pass dispatch semantics
+  where MIDAS's ASSEM1-style approach reduces the largest payload
+  or persistent state. AS6's simpler pass/expression boundaries are
+  an additional structural reference, not a native memory benchmark.
+  Avoid importing AS6's fixed symbol array, linear symbol lookup,
+  heap expression trees or fixed temporary filename.
+- [ ] Measure layout/emit/cold overlay maxima together. V5 window
+  10400, emit 10379, layout 10111, cold 10004; reductions in a
+  non-largest overlay alone need not reduce RAM. Rebalance using
+  linked maps, preserve one window and measure reloads. Reduce
+  stack reservation only if maximum-depth and expression stress
+  prove the new bound; never reduce supported limits to fit.
+  Consider packing frame metadata/halfword fields only with
+  proven range checks. Keep six-overlay V5 as the regression oracle.
+
+### P2.2 - Compact symbols and hash/cache organization
+
+- [ ] MIDAS X35/73 uses two words plus a packed metadata halfword
+  (2.5 words/slot); later MIDAS 108/458 uses three words and
+  open addressing, first-probe fast path, deleted slots and block
+  shadowing. MACRO-10 SRCH/INSERT uses sorted two-word typical
+  entries, extra cells for full values/relocation, and BLT shifts.
+  FAIL uses five-word chained user entries with flags and reusable
+  storage. Compare these representations with DAS's three metadata
+  words + name. Preserve bounded spill-backed capacity, full 36-bit
+  values, namespace/visibility, section and relocation semantics.
+- [ ] Pack exact 7-bit names (five characters per word): 63 chars
+  require 13 instead of 16 words, hence fixed scratch records
+  19 -> 16 words (15.8% fewer scratch words). ALSO measure actual
+  packed cache and temporary representation; DAS cache currently
+  has unpacked struct sym names, so changing disk format alone
+  does not deliver those RAM savings. Benchmark code cost.
+- [ ] Study one-word short SIXBIT names with explicit exact
+  long-name/ASCII7 fallback, variable-length name pools or split
+  metadata/name storage. Measure actual name length distributions.
+  Do not fold case, truncate names, conflate namespaces or accept
+  hash-only equality. Variable records need checked offsets/indexes,
+  updated chains and private-format versioning; ordinal references
+  cannot silently become byte/word offsets. Keep host and native
+  format boundaries and legacy host DASIR3 compatibility explicit.
+- [ ] Evaluate packed halfword links/bucket heads, fast first-probe
+  and direct-cache hits, variable cache associativity/size and
+  reusable dead slots. V5 baseline 64 heads and seven modeled
+  21-word cache entries. Compare bounded MIDAS-style probing,
+  FAIL-style chaining and MACRO-style binary search in the
+  actual scratch-backed workload. No whole-table BLT shift for
+  every disk insertion or unbounded resident table. Check worst-case
+  collisions, wrap, deletion, SET visibility, full values and
+  capacity. Use counters for scratch seeks, words and comparisons.
+
+### P2.3 - Literals and macro text (missing specific historical items)
+
+- [ ] MIDAS CONTAB/CONBIT and MACRO STOLIT: store literal image
+  word count and offset with each record, so lit_find_text need
+  not unpack/recompute unrelated bodies. Current scan can do
+  quadratic work for many unique literals. Evaluate bounded
+  disk-backed hash/index and compact numeric literal keys;
+  compare full contents and relocation tags, not just hash.
+  Preserve separate numeric/text identity unless equivalence is
+  proved; retain nested literals, SET snapshots, forward
+  references, scope, section and relocation distinctions.
+- [ ] MIDAS X35 macro compaction and FAIL's encoded argument
+  references: evaluate tokenized/packed macro definition bodies
+  with parameter references encoded once at definition time.
+  Measure repeated invocation and IRP/IRPC expansion, scratch
+  reads/writes, code size and overlay switches. Preserve escape,
+  substitution, source order, conditional and local-name rules;
+  retain existing diagnostic/length limits and byte-exact results.
+  Do not cache all macro bodies in RAM.
+- [ ] Evaluate lifetime-based reuse of expired macro/iterator,
+  literal and fixup records (MIDAS compaction; FAIL GFST/free
+  storage). Reclaim only after the final consumer; SET history,
+  deferred expressions, nested expansions and output relocation
+  may still reference older records. Use stable checked references
+  and measured bounded free-list metadata. Disk savings alone
+  are secondary; prioritize reduced resident work and I/O.
+
+### P2.4 - Fixups, source passes and bounded scratch
+
+- [ ] FAIL CCFIX/PFIX: prototype compact fixup chains for current
+  forward assignment and relocation paths, including recycling
+  resolved entries and deferring complex expressions. Keep full
+  36-bit values and source-order EQU/SET/IFDEF semantics. DXR must
+  be fully resolved; DOBJ/DLINK has its own relocation contract.
+  Measure live fixup counts and scratch locality vs current replay.
+- [ ] MIDAS and FAIL one-pass options: experiment with a true
+  one-source-pass path only after the focused fixup work. Compare
+  rereading immutable input, retained IR and bounded fixups, with
+  equal output and memory. Preserve literal placement, forward
+  references, section layout and optimizer safety. FAIL's historical
+  speed claims do not establish lower RAM or a speedup for DAS.
+  No wholesale one-pass rewrite without measured benefit.
+- [ ] Test a bounded in-process fast path for small inputs using
+  storage freed by earlier lifetime work, with ordinary seekable
+  spill backing for larger inputs. No mandatory scratch elimination
+  or unbounded memory. Evaluate direct relocation/output streaming
+  only where later fixups do not invalidate already emitted data.
+
+### P2.5 - Shared opcode/optimizer work and qualification
+
+- [ ] MACRO-10 OPTSCH/OPHSH: compare four packed 9-bit opcode
+  values per word plus sorted names, optional quadratic probing
+  and the current DAS compact membership/encoding tables.
+  Evaluate regular opcode-family suffix decoding. Measure code
+  plus data and lookup cost; integrate with the independent
+  P3 CPU/alias oracle. Preserve separation of opcode, AC,
+  addressing fields, pseudo-ops and EXTEND descriptors.
+- [ ] Move the existing optimizer into an optional overlay only
+  if its measured working set permits. Native -F must not become
+  active until native equivalence and RAM gates pass. Keep opt-out
+  and compare flags, skip paths, memory and relocation semantics.
+- [ ] For each experiment freeze V5 and toolchain identities, measure
+  linked image, largest overlay, BSS, reserved/observed stack,
+  rounded physical allocations, instruction counts, overlay reloads,
+  scratch seeks/words and runtime. Re-run independent DXR/DOBJ,
+  long/case-sensitive symbols, literal/SET/fixup regressions,
+  maximum combined nesting, concurrent jobs and failure cleanup
+  in SIMH/D6FS. Retain the smaller proven implementation, with
+  RAM first and speed a close second; do not lower existing gates.
+  If an experiment fails, distinguish invalid idea from implementation
+  error before discarding it. Keep tests in daimos-testkit. No
+  unreviewed verbatim historical code transplantation.
+
+Historical evidence: see both references below. Static historical
+table sizes are not complete process sizes. MACRO-6 original source
+remains unlocated; incomplete and reconstructed versions are not
+independent verified implementations. Further archival/runtime
+comparison is optional and not a prerequisite for implementing
+a measured DAS improvement.
 
 ## P3 - Exact CPU coverage independent of syntax
 
@@ -204,8 +520,11 @@ disk usage is secondary. Do not trade correctness for smaller images.
 - [ ] Verify opcode, AC, I/X/Y fields, I/O, JRST subfunctions, floating
   point, byte operations, EXTEND descriptors and legal addressing modes.
   Test positive and negative forms in instructions and literals.
-  Investigate ARG, OR and XHLLI aliases and EXTEND names from the
-  comparison; do not confuse OS-specific macros with hardware opcodes.
+  Investigate ARG, OR, XHLLI and XSFM/SFM spellings and named EXTEND
+  suboperations (e.g. CVTDBO, XBLT) from the comparison. Do not treat
+  these as missing ordinary hardware opcodes; MIDAS ERJMP/ERCAL are
+  OS-specific dispatch aliases. Verify PSECT/extended addressing
+  separately; a .DIRECTIVE CPU header alone is not ISA validation.
 - [ ] Measure table compression and algorithmic suffix decoding against
   exact numeric oracles. Keep the smaller proven implementation.
   Keep ADDR30, WORD36 and halfword relocation semantics distinct.
@@ -257,6 +576,8 @@ disk usage is secondary. Do not trade correctness for smaller images.
 ## References
 
 - pdp10-doc/TOOLCHAIN/PDP10-HISTORICAL-ASSEMBLER-COMPARISON-20261206-V1.MD
+- pdp10-doc/TOOLS/DAS-HISTORICAL-ASSEMBLERS-20261206-V1.MD
+- pdp10-doc/TOOLCHAIN/DAS-OVERLAY-ACCEPTANCE-20261206-V5.MD
 - pdp10-doc/TOOLS/DAS.MD (historical engineering reference)
 - pdp10-doc/USER/SIXMD.MD
 - pdp10-doc/TOOLCHAIN/DAS-LONG-IDENTIFIERS-20261201-V1.MD
