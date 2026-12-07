@@ -39,8 +39,8 @@ make native PDP10_PREFIX=/path/to/pdp10-prefix DAIMOS_REPO=/path/to/DAIMOS
 ```
 
 The native build publishes `das.dxr` and `DOVL02` only after a strict
-15360-word user-extent check and exact manifest relink verification.
-Native V14 requires KCC with the dynamic-frame aggregate-return ABI
+14336-word user-extent check and exact manifest relink verification.
+Native V19 requires KCC with the dynamic-frame aggregate-return ABI
 correction (2026-12-06). KCC compiles the resident dispatcher and six overlays. DOVL02 stores
 main overlays in execution order with inline checked records. DLINK links
 them against the current DAIMOS ABI. The native profile omits the

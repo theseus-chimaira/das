@@ -97,13 +97,22 @@ static FILE das_native_stderr = { DSYS_STDERR, 0, 1 };
 #if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 1 || DAS_NATIVE_STAGE == 3 || DAS_NATIVE_STAGE == 4 || DAS_NATIVE_STAGE == 5
 static int das_native_is_space(int c)
 {
+#ifdef DAS_NATIVE_STAGE
+    return c == ' ' || (c >= '\t' && c <= '\r');
+#else
     return c == ' ' || c == '\t' || c == '\n' || c == '\r' ||
         c == '\f' || c == '\v';
+#endif
 }
 
 static int das_native_is_alpha(int c)
 {
+#ifdef DAS_NATIVE_STAGE
+    c &= ~040;
+    return c >= 'A' && c <= 'Z';
+#else
     return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z');
+#endif
 }
 
 static int das_native_is_digit(int c)
@@ -186,7 +195,7 @@ extern void das_native_memcpy(unsigned char *dst, const unsigned char *src,
 #define memcpy(d,s,n) \
     das_native_memcpy((unsigned char *)(d), (const unsigned char *)(s), (n))
 
-#if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 1 || DAS_NATIVE_STAGE == 3 || DAS_NATIVE_STAGE == 4 || DAS_NATIVE_STAGE == 5
+#ifndef DAS_NATIVE_STAGE
 static void das_native_memmove(unsigned char *dst, const unsigned char *src,
                                size_t n)
 {
@@ -270,9 +279,24 @@ static unsigned long das_native_strtoul(const char *s, char **endp, int base)
 {
     unsigned long v;
     int d;
+#ifdef DAS_NATIVE_STAGE
+    unsigned int ch;
+#endif
 
     v = 0UL;
     for (;;) {
+#ifdef DAS_NATIVE_STAGE
+        /* Load each 9-bit input byte just once. ASCII case folding
+         * applies only to the hexadecimal digit range. */
+        ch=(unsigned char)*s;
+        if (ch>='0' && ch<='9')
+            d=(int)(ch-'0');
+        else {
+            ch|=040U;
+            if (ch<'a' || ch>'f') break;
+            d=(int)(ch-'a'+10U);
+        }
+#else
         if (*s >= '0' && *s <= '9')
             d = *s - '0';
         else if (*s >= 'A' && *s <= 'F')
@@ -281,6 +305,7 @@ static unsigned long das_native_strtoul(const char *s, char **endp, int base)
             d = *s - 'a' + 10;
         else
             break;
+#endif
         if (d >= base)
             break;
         v = v * (unsigned long)base + (unsigned long)d;

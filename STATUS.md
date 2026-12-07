@@ -1,5 +1,84 @@
 # DAS current status
 
+## 2026-12-06: DAS V19 shared key and stage closure
+
+Removed unused native memmove and emit literal membership code.
+Native directive/opcode/alias/I/O lookup shares one 5-bit key.
+Image 2067 + BSS 10579 + stack 1024 + origin 16 = 13686.
+Window 10048, tail 273, bundle 39521. VM 14336, direct peak
+14664; 374 logical words remain to 13K. 161784 C classifier
+comparisons; SIMH/D6FS 112/112 (regression 21, opcode 4,
+stress 63, lexer 4, startup 10, strict policy 10).
+12 observed V19 exits, max stack 727, bad=0. Other suites
+functional only. Standard instructions 35553650 -> 35008048;
+opcode pair 32033619 -> 31531252. Final pair byte-identical.
+KCC ccout.c TLZ immediate host-width defect independently
+reproduced and fixed; 39 exact immediate checks, 234 actual
+PDP-6 SIMH result checks pass; old compiler negative fails.
+Fixed-compiler V19 rebuild is byte-identical to tested pair.
+Source changes adopted; no full KCC requalification, commit,
+install, kernel/ABI change or TSFS/DTFS test.
+Documentation: pdp10-doc/TOOLCHAIN/DAS-SHARED-KEY-20261206-V19.MD
+and KCC-TLZ-HOST-WIDTH-20261206-V1.MD.
+
+## 2026-12-06: DAS V18 opcode families qualified and adopted
+
+414 main/extra names in 157 descriptors (75 complete families);
+exact suffix and exception lookup, same base/nonbase policy,
+separate aliases/I/O. Native stages retain only needed tables.
+Removed 399 unused resident table words; smaller window saves 75.
+Image 2067 + BSS 10755 + stack 1024 + origin 16 = 13862.
+Window 10224, protected tail 273, bundle 40354.
+VM 14336, direct peak 14664; 550 words remain to 13K.
+200495 exact C key and 105144 layout membership comparisons pass.
+98/98 SIMH/D6FS (opcode 4, regression 21, startup 10, stress 63);
+17 observed exits, max stack 1011, bad=0. Stress functional only.
+Opcode DXR/DOBJ instructions 32223802 -> 32033619 (-0.59%);
+standard ten assemblies 35895566 -> 35553650 (-0.95%).
+Final regular pair exact; host unchanged. Strict 14K gate retained.
+No ABI, KCORE, TSFS/DTFS, commit or installation.
+Documentation: pdp10-doc/TOOLCHAIN/DAS-OPCODE-FAMILY-20261206-V18.MD.
+
+## 2026-12-06: DAS V17 14K qualification and adoption
+
+V16 122/122 and V17 126/126 SIMH/D6FS checks pass. V17 native
+image 2466 + BSS 10830 + stack 1024 + origin 16 = 14336.
+Overlay window 10299, protected tail 273, bundle 41672.
+Ten observed regression exits: VM 14336, directly owned
+peak 14664 incl 328 U-area, stack max 727, bad=0.
+One 1024-word physical allocation block saved vs V15/V16.
+Standard ten assemblies execute 35895566 user instructions
+vs 38057843 in V16 (-5.68%). Plain stress and long startup
+probes pass; their V17 stack/physical peaks not instrumented.
+V16 29 observed exits max stack 1011; initial observed
+stress timeout, plain fresh-media retry 63/63.
+Final regular source rebuild byte-identical to qualified
+V17 pair, strict 14336 packer gate, V16 negative control
+refused. Host unchanged. No KCORE, ABI, stack, TSFS/DTFS
+or shared-prefix change. Not committed/installed.
+Documentation: pdp10-doc/TOOLCHAIN/DAS-SYMBOL-LEXER-20261206-V17.MD.
+
+## 2026-12-06: DAS V15 literal-header optimization (SIMH/D6FS PASS)
+
+Native private literal header stores pair extent plus length.
+Skip unrelated payloads, compare full text when lengths match;
+finish rechecks extent. Compact literal token scanning.
+Layout 10260, cold 10167, emit 10358, window 10544, tail 273,
+bundle 42447 (-204). Image 2466, BSS 11082, logical 14588.
+VM 15360 plus U-area 328; observed direct peak 15688 unchanged.
+21/21 installed regression, 63/63 stress, 4/4 literal-target
+probes, V14 baseline 4/4. Per targeted assembly seeks 3802 ->
+2344, reads 3774 -> 2316, words 3960 -> 2416; DXR instructions
+6951655 -> 3271415, DOBJ 6960167 -> 3279943. Two observed V15
+exits stack 565/568, bad=0. Exact final native pair, host binary
+unchanged. Adopted source only, not committed/installed.
+No TSFS/DTFS test or kernel changes; stable clean DAIMOS
+5ddb81d3 plus prior packaging. Fixed stack reserve 1024 remains.
+252 more logical words to next boundary with existing stack.
+Separate numeric parser build-only experiment saves 11 overlay
+words; not merged. Documentation:
+pdp10-doc/TOOLCHAIN/DAS-LITERAL-HEADER-20261206-V15.MD.
+
 ## 2026-12-06: V14 release with corrected KCC
 
 User authorized commit, push and installation of DAS and KCC.
