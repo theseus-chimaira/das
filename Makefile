@@ -12,7 +12,7 @@ RMR = rm -rf
 BINARIES = das das2 dxrcheck dxrconvert s6filter s6text
 ALIAS = pdp10-dec-none-as
 PROGRAMS = ${BINARIES} ${ALIAS}
-.PHONY: all manual-check native native-driver native-phases install uninstall clean help FORCE
+.PHONY: all manual-check native install uninstall clean help FORCE
 
 DAIMOS_REPO ?= ../DAIMOS
 NATIVE_BUILD_DIR ?= build-native-v1
@@ -71,27 +71,6 @@ manual-check: ${MANUAL}
 
 # Public native build: an independently verified matched resident/bundle pair.
 native: manual-check ${NATIVE_BUILD_DIR}/das.dxr ${NATIVE_BUILD_DIR}/DOVL02
-
-native-driver: ${NATIVE_BUILD_DIR}/das-legacy-driver-v1.dxr
-
-native-phases: ${NATIVE_BUILD_DIR}/das1.dxr ${NATIVE_BUILD_DIR}/das2.dxr
-
-# Non-installable monolithic reference for the overlay migration.  Its
-# linked size exceeds the PDP-6 DAS memory gate; do not make it the
-# default native target or stage it into a DAIMOS guest.
-.PHONY: native-single-reference-v1
-native-single-reference-v1: manual-check ${NATIVE_BUILD_DIR}/das-single-reference-v1.dxr
-
-${NATIVE_BUILD_DIR}/das-single-reference-v1.s: das_native.c das.c das_native_runtime.h ${PDP10_KCC}
-	mkdir -p ${NATIVE_BUILD_DIR}
-	${PDP10_KCC} ${NATIVE_KCCFLAGS} ${NATIVE_CPPFLAGS} -S $< -o $@
-
-${NATIVE_BUILD_DIR}/das-single-reference-v1.dobj: ${NATIVE_BUILD_DIR}/das-single-reference-v1.s das
-	${NATIVE_DAS} -F -C -L ${NATIVE_BUILD_DIR}/das-single-reference-v1.labels -O $@ $<
-
-${NATIVE_BUILD_DIR}/das-single-reference-v1.dxr: ${NATIVE_BUILD_DIR}/das-single-reference-v1.dobj ${NATIVE_COMMON_OBJS}
-	${PDP10_DLINK} --daimos-uuo-relax -b 020 -o $@ \
-		-M ${NATIVE_BUILD_DIR}/das-single-reference-v1.map ${NATIVE_COMMON_OBJS} $<
 
 # Resident overlay loader, also available independently for SIMH tests.
 .PHONY: native-overlay-loader-v1
@@ -187,27 +166,6 @@ publish-native-v19:
 	fi; \
 	ok=1; printf 'DAS overlay reference: %s\n' "$$work"
 
-${NATIVE_BUILD_DIR}/das-driver-v1.s: das_native_driver.c ${PDP10_KCC}
-	mkdir -p ${NATIVE_BUILD_DIR}
-	${PDP10_KCC} ${NATIVE_KCCFLAGS} ${NATIVE_CPPFLAGS} -S $< -o $@
-
-${NATIVE_BUILD_DIR}/das1-v1.s: das_native1.c das.c das_native_runtime.h ${PDP10_KCC}
-	mkdir -p ${NATIVE_BUILD_DIR}
-	${PDP10_KCC} ${NATIVE_KCCFLAGS} ${NATIVE_CPPFLAGS} -S $< -o $@
-
-${NATIVE_BUILD_DIR}/das2-v1.s: das_native2.c das.c das_native_runtime.h ${PDP10_KCC}
-	mkdir -p ${NATIVE_BUILD_DIR}
-	${PDP10_KCC} ${NATIVE_KCCFLAGS} ${NATIVE_CPPFLAGS} -S $< -o $@
-
-${NATIVE_BUILD_DIR}/das-driver-v1.dobj: ${NATIVE_BUILD_DIR}/das-driver-v1.s das
-	${NATIVE_DAS} -F -C -O $@ $<
-
-${NATIVE_BUILD_DIR}/das1-v1.dobj: ${NATIVE_BUILD_DIR}/das1-v1.s das
-	${NATIVE_DAS} -F -C -O $@ $<
-
-${NATIVE_BUILD_DIR}/das2-v1.dobj: ${NATIVE_BUILD_DIR}/das2-v1.s das
-	${NATIVE_DAS} -F -C -O $@ $<
-
 ${NATIVE_BUILD_DIR}/crt0-v1.dobj: ${DAIMOS_REPO}/userland/libc/crt0.s das
 	mkdir -p ${NATIVE_BUILD_DIR}
 	${NATIVE_DAS} -F -C -O $@ $<
@@ -219,21 +177,6 @@ ${NATIVE_BUILD_DIR}/syscall-v1.dobj: ${DAIMOS_REPO}/userland/libc/syscall.s das
 ${NATIVE_BUILD_DIR}/syscall-helpers-v1.dobj: ${DAIMOS_REPO}/userland/libc/syscall_helpers.s das
 	mkdir -p ${NATIVE_BUILD_DIR}
 	${NATIVE_DAS} -F -C -O $@ $<
-
-${NATIVE_BUILD_DIR}/das-legacy-driver-v1.dxr: ${NATIVE_BUILD_DIR}/das-driver-v1.dobj ${NATIVE_COMMON_OBJS}
-	${PDP10_DLINK} --daimos-uuo-relax -b 020 -o $@ \
-		-M ${NATIVE_BUILD_DIR}/das-v1.map ${NATIVE_COMMON_OBJS} \
-		${NATIVE_BUILD_DIR}/das-driver-v1.dobj
-
-${NATIVE_BUILD_DIR}/das1.dxr: ${NATIVE_BUILD_DIR}/das1-v1.dobj ${NATIVE_COMMON_OBJS}
-	${PDP10_DLINK} --daimos-uuo-relax -b 020 -o $@ \
-		-M ${NATIVE_BUILD_DIR}/das1-v1.map ${NATIVE_COMMON_OBJS} \
-		${NATIVE_BUILD_DIR}/das1-v1.dobj
-
-${NATIVE_BUILD_DIR}/das2.dxr: ${NATIVE_BUILD_DIR}/das2-v1.dobj ${NATIVE_COMMON_OBJS}
-	${PDP10_DLINK} --daimos-uuo-relax -b 020 -o $@ \
-		-M ${NATIVE_BUILD_DIR}/das2-v1.map ${NATIVE_COMMON_OBJS} \
-		${NATIVE_BUILD_DIR}/das2-v1.dobj
 
 install: all
 	$(MAKE) install-built-v1
@@ -269,9 +212,6 @@ help:
 	@echo "  make install    install host tools"
 	@echo "  make native     build native DAS and matching DOVL02 bundle"
 	@echo "  make manual-check validate the authoritative SIXMD manual"
-	@echo "  make native-driver build legacy native phase driver (reference only)"
-	@echo "  make native-phases build legacy DAS1/DAS2 images (reference only)"
-	@echo "  make native-single-reference-v1  build oversized, non-installable overlay reference"
 	@echo "  make native-overlay-loader-v1    build the standalone resident loader object"
 	@echo "  make native-overlay-objects-v19   build non-installable DAS stage objects"
 	@echo "  make native-overlay-bundle-v19    build and verify a separate DAS/DOVL02 pair"

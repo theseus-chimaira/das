@@ -49,9 +49,10 @@ host-only optimizer. Install the matching pair:
 - `/OPTION/BASE/EXEC/DAS`
 - `/OPTION/BASE/LIBEXEC/DAS/DOVL02`
 
-The native DAS1/DAS2 launch chain is no longer installed. Legacy
-`native-driver` and `native-phases` targets are retained only for
-historical reference; they are not the public native build.
+The obsolete native DAS1/DAS2 launch chain and oversized monolithic
+reference have been removed from the current source tree. Historical
+implementations remain recoverable from Git history. Host DAS2 remains
+the separate host second-phase program.
 
 Native scratch selection is `-T directory`, exported `DAS_SCRATCH`,
 then `/SCRATCH`. Work names include the process number and kind.
