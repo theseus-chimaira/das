@@ -118,7 +118,7 @@ static int validate(struct dxr_file *dxr)
 {
     unsigned long long image_end, reloc_end;
 
-    if (dxr->nwords < 3) {
+    if (dxr->nwords < 2) {
         fprintf(stderr, "dxrconvert: short DXR header\n");
         return 1;
     }
@@ -139,18 +139,44 @@ static int validate(struct dxr_file *dxr)
     }
     dxr->reloc_words = (dxr->image_words + 35U) / 36U;
 
-    dxr->header_words = 3U;
-    dxr->text_words = DXR_LH(dxr->words[2]);
-    if (dxr->text_words > dxr->image_words ||
-        DXR_RH(dxr->words[2]) == 0U || DXR_RH(dxr->words[2]) > 1024U) {
-        fprintf(stderr, "dxrconvert: invalid TEXT/stack metadata\n");
+    /* Diagnose truncation against the two-word DXR1 form first. */
+    image_end = 2ULL + (unsigned long long)dxr->image_words;
+    reloc_end = image_end + (unsigned long long)dxr->reloc_words;
+    if (dxr->nwords < image_end) {
+        fprintf(stderr, "dxrconvert: truncated image\n");
         return 1;
     }
-    image_end = 3ULL + dxr->image_words;
-    reloc_end = image_end + dxr->reloc_words;
-    if (dxr->nwords != reloc_end) {
-        fprintf(stderr, "dxrconvert: inconsistent DXR length\n");
+    if (dxr->nwords < reloc_end) {
+        fprintf(stderr, "dxrconvert: truncated relocation bitmap\n");
         return 1;
+    }
+    if (dxr->nwords > reloc_end + 1ULL) {
+        fprintf(stderr, "dxrconvert: trailing words after relocation bitmap\n");
+        return 1;
+    }
+    if (dxr->nwords == reloc_end) {
+        dxr->header_words = 2U;
+        dxr->text_words = 0U;
+    } else {
+        dxr->header_words = 3U;
+        dxr->text_words = DXR_LH(dxr->words[2]);
+        /* v1976 marked DAIMOS DXR2. Conversion to a raw image does not
+         * retain executable policy, but must use the true text count. */
+        if ((dxr->text_words & 0400000U) && dxr->image_words <= 0300000U) {
+            if (DXR_RH(dxr->words[1]) & 0400000U) {
+                fprintf(stderr, "dxrconvert: RT_REQUIRED cannot be mutable-compressible\n");
+                return 1;
+            }
+            dxr->text_words &= 0377777U;
+        }
+        if (dxr->text_words > dxr->image_words) {
+            fprintf(stderr, "dxrconvert: text size exceeds image size\n");
+            return 1;
+        }
+        if (DXR_RH(dxr->words[2]) != 0647022ULL) {
+            fprintf(stderr, "dxrconvert: bad DXR2 text metadata tag\n");
+            return 1;
+        }
     }
     return 0;
 }

@@ -118,8 +118,8 @@ static int validate(const struct dxr_file *dxr,
     unsigned long long w0, w1, image_end, reloc_end;
     unsigned int entry, image_words, bss_words, reloc_words, header_words;
 
-    if (dxr->nwords < 3) {
-        fprintf(stderr, "dxrcheck: short header: got %llu words, need 3\n", dxr->nwords);
+    if (dxr->nwords < 2) {
+        fprintf(stderr, "dxrcheck: short header: got %llu words, need 2\n", dxr->nwords);
         return 1;
     }
     w0 = dxr->words[0];
@@ -144,25 +144,67 @@ static int validate(const struct dxr_file *dxr,
     }
     reloc_words = (image_words + 35U) / 36U;
 
-    header_words = 3U;
-    if (DXR_LH(dxr->words[2]) > image_words ||
-        DXR_RH(dxr->words[2]) == 0U || DXR_RH(dxr->words[2]) > 1024U) {
-        fprintf(stderr, "dxrcheck: invalid TEXT/stack metadata\n");
-        return 1;
-    }
-    image_end = 3ULL + image_words;
-    reloc_end = image_end + reloc_words;
+    /*
+     * DXR1 has a two-word header.  DXR2 adds exactly one metadata word.
+     * Diagnose files shorter than even DXR1 before deciding which header
+     * form was intended; otherwise the detailed truncation checks below
+     * are unreachable behind the exact-length test.
+     */
+    image_end = 2ULL + (unsigned long long)image_words;
+    reloc_end = image_end + (unsigned long long)reloc_words;
     if (dxr->nwords < image_end) {
-        fprintf(stderr, "dxrcheck: truncated image\n");
+        fprintf(stderr, "dxrcheck: truncated image: got %llu words, need %llu "
+                        "(2 header + %u image)\n",
+                dxr->nwords, image_end, image_words);
         return 1;
     }
     if (dxr->nwords < reloc_end) {
-        fprintf(stderr, "dxrcheck: truncated relocation bitmap\n");
+        fprintf(stderr, "dxrcheck: truncated relocation bitmap: got %llu words, need %llu "
+                        "(2 header + %u image + %u reloc)\n",
+                dxr->nwords, reloc_end, image_words, reloc_words);
         return 1;
     }
-    if (dxr->nwords != reloc_end) {
-        fprintf(stderr, "dxrcheck: trailing words\n");
+    if (dxr->nwords > reloc_end + 1ULL) {
+        fprintf(stderr, "dxrcheck: trailing words: got %llu words expected %llu or %llu\n",
+                dxr->nwords, reloc_end, reloc_end + 1ULL);
         return 1;
+    }
+    if (dxr->nwords == reloc_end) {
+        header_words = 2U;
+    } else {
+        unsigned int tag;
+        unsigned int value;
+
+        header_words = 3U;
+        tag = DXR_RH(dxr->words[2]);
+        value = DXR_LH(dxr->words[2]);
+        if (tag == 0647022U) { /* SIXBIT /TX2/ */
+            /* v1976: bit 17 is mutable-RAM eligibility, not text size.
+             * Preserve the historical large-image check outside this
+             * DAIMOS-sized marked format. */
+            if ((value & 0400000U) && image_words <= 0300000U) {
+                if (DXR_RH(w1) & 0400000U) {
+                    fprintf(stderr, "dxrcheck: RT_REQUIRED cannot be mutable-compressible\n");
+                    return 1;
+                }
+                value &= 0377777U;
+            }
+            if (value > image_words) {
+                fprintf(stderr, "dxrcheck: text size exceeds image size\n");
+                return 1;
+            }
+        } else if (tag == 0636422U) { /* SIXBIT /ST2/ */
+            /* ST2 replaces the text-prefix field in *uncompressed,
+             * non-PURE* DXR2. Its LH is an explicit stack reservation. */
+            if (value < 00400U || value > 02000U ||
+                (DXR_RH(w1) & 0300000U) != 0U) {
+                fprintf(stderr, "dxrcheck: invalid ST2 stack reservation\n");
+                return 1;
+            }
+        } else {
+            fprintf(stderr, "dxrcheck: bad DXR2 metadata tag\n");
+            return 1;
+        }
     }
     *entry_out = entry;
     *image_out = image_words;

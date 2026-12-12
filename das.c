@@ -2085,18 +2085,17 @@ int das_native_assemble_mem(const struct das_nrec *src,
     image_words = loc;
     if (image_words == 0) return 12;
     reloc_words = (image_words + 35U) / 36U;
-    if (outmax < 3U + image_words + reloc_words) return 30;
+    if (outmax < 2U + image_words + reloc_words) return 30;
 
     out[0] = DAS_WORD(DAS_MAGIC_DXR, 0);
     out[1] = DAS_WORD(image_words, bss);
-    out[2] = DAS_WORD(image_words, 1024U);
-    for (i = 0; i < image_words + reloc_words; i++) out[3U + i] = 0;
-    relbase = 3U + image_words;
+    for (i = 0; i < image_words + reloc_words; i++) out[2U + i] = 0;
+    relbase = 2U + image_words;
 
     loc = 0;
     for (i = 0; src[i].kind != DAS_NREC_END; i++) {
         if (src[i].kind == DAS_NREC_LABEL || src[i].kind == DAS_NREC_BSS) continue;
-        outp = 3U + loc;
+        outp = 2U + loc;
         if (src[i].kind == DAS_NREC_OP_SYM) {
             if (src[i].arg >= DAS_NMAX_SYM || symv[src[i].arg] == DAS_HALF_MASK) return 20;
             out[outp] = das_enc_mem(src[i].op, src[i].ac, 0, 0,
@@ -2113,7 +2112,7 @@ int das_native_assemble_mem(const struct das_nrec *src,
         loc++;
     }
 
-    *outwords = 3U + image_words + reloc_words;
+    *outwords = 2U + image_words + reloc_words;
     return 0;
 }
 
@@ -2134,7 +2133,6 @@ int das_native_selftest(void)
     static const das_word_t expect[] = {
         DAS_WORD(DAS_W(0447062), 0),
         DAS_WORD(4, 5),
-        DAS_WORD(4, 1024U),
         DAS_W(0201040000002),
         DAS_W(0254000000003),
         DAS_W(0000000123456),
@@ -8665,17 +8663,17 @@ static int output_finish_object(struct das_output *out)
 #if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 2
 static int output_begin(struct das_output *out, FILE *file,
                         unsigned int entry, unsigned int image_words,
-                        unsigned int bss_words, unsigned int text_words,
+                        unsigned int bss_words,
                         das_word_t *relmap,
                         unsigned int relmap_words)
 {
-    das_word_t header[3];
+    das_word_t header[2];
 
     memset(out, 0, sizeof(*out));
     out->file = file;
     out->ctx = 0;
     out->object_mode = 0;
-    out->header_words = 3U;
+    out->header_words = 2U;
     out->relmap = relmap;
     out->relmap_words = relmap_words;
     out->image_words = image_words;
@@ -8684,10 +8682,9 @@ static int output_begin(struct das_output *out, FILE *file,
 #endif
     header[0] = DAS_WORD(DAS_MAGIC_DXR, entry);
     header[1] = DAS_WORD(image_words, bss_words);
-    header[2] = DAS_WORD(text_words, 1024U);
-    if (write_words_host(file, header, 3U) != 0)
+    if (write_words_host(file, header, 2U) != 0)
         return -1;
-    out->word_pos = 3U;
+    out->word_pos = 2U;
     return 0;
 }
 #endif /* native stage */
@@ -8726,7 +8723,7 @@ static int output_finish(struct das_output *out)
     if (output_flush(out) != 0)
         return -1;
 #endif
-    if (output_seek_raw(out, 3U + out->image_words) != 0)
+    if (output_seek_raw(out, 2U + out->image_words) != 0)
         return -1;
 #if defined(DAS_NATIVE) && !defined(DAS_NATIVE_PHASE1_ONLY)
     {
@@ -12696,7 +12693,7 @@ static void native_check_output_size_v1(struct asmctx *c)
     if (!c->object_mode &&
         (text_total(c) + data > EXEC_DXR_MAX_IMAGE_WORDS ||
          bss > EXEC_DXR_MAX_BSS_WORDS ||
-         text_total(c) + data + bss + EXEC_DXR_MAX_STACK_WORDS > 040000U))
+         text_total(c) + data + bss + EXEC_DXR_STACK_WORDS > 040000U))
         die("output exceeds native DXR process limit");
 }
 #endif /* native stage */
@@ -12895,7 +12892,7 @@ static int assemble_phase2_stream(FILE *f, const char *outfile)
     {
 #endif
         rc = output_begin(&output, o, c->entry, image_words,
-            c->loc[DAS_SEC_BSS], text_total(c), relmap, reloc_words);
+            c->loc[DAS_SEC_BSS], relmap, reloc_words);
 #ifdef DAS_NATIVE
         if (rc == 0)
             rc = output_begin_reloc_spill(&output, &c->relmap_spill);
@@ -13130,7 +13127,7 @@ DAS_STAGE_ENTRY int das_prepare_entry_v1(void *arg)
         rc = output_begin_object(&job->output, o, c, image_words);
     else {
         rc = output_begin(&job->output, o, c->entry, image_words,
-                          c->loc[DAS_SEC_BSS], text_total(c), 0, reloc_words);
+                          c->loc[DAS_SEC_BSS], 0, reloc_words);
         if (rc == 0)
             rc = output_begin_reloc_spill(&job->output, &c->relmap_spill);
     }
@@ -13499,7 +13496,7 @@ static int assemble_file(const char *infile, const char *outfile,
         rc = output_begin_object(&output, o, c, image_words);
     else {
         rc = output_begin(&output, o, c->entry, image_words,
-                          c->loc[DAS_SEC_BSS], text_total(c), relmap, reloc_words);
+                          c->loc[DAS_SEC_BSS], relmap, reloc_words);
 #ifdef DAS_NATIVE
         if (rc == 0)
             rc = output_begin_reloc_spill(&output, &c->relmap_spill);
