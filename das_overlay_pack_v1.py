@@ -18,7 +18,6 @@ HALF = (1 << 18) - 1
 MAGIC = 0o445766542021
 STREAM_MAGIC = 0o445766542022
 DXR = 0o447062
-TX2 = 0o647022
 HEADER = 4
 RECORD = 4
 
@@ -70,10 +69,10 @@ def resident_layout(image, symbols, capacity, count, max_user_words,
     """Verify a static BSS window or a reserved-at-startup BRK window."""
     v = words(image)
     if len(v) < 4 or v[0] >> 18 != DXR:
-        raise ValueError("resident must be a fixed-base DXR2")
+        raise ValueError("resident must be a fixed-base DXR")
     n, bss = v[1] >> 18, v[1] & 0o77777
-    if (v[2] & HALF) != TX2 or len(v) != 3 + n + (n + 35) // 36:
-        raise ValueError("invalid resident DXR2 extent")
+    if not 0 < (v[2] & HALF) <= 1024 or len(v) != 3 + n + (n + 35) // 36:
+        raise ValueError("invalid resident DXR extent")
     if any(v[3+n:]) or symbols.get("_start") != 0o20:
         raise ValueError("resident must be fixed at logical origin 020")
     if v[1] & (HALF ^ 0o77777) or v[2] >> 18 > n:
@@ -81,7 +80,7 @@ def resident_layout(image, symbols, capacity, count, max_user_words,
     manifest = symbols[symbol] - 0o20
     if not 0 <= manifest <= n - HEADER - count * RECORD:
         raise ValueError("manifest outside resident image")
-    rounded = (0o20 + n + bss + 1024 + 1023) & ~1023
+    rounded = (0o20 + n + bss + (v[2] & HALF) + 1023) & ~1023
     base = rounded if dynamic else symbols["das_overlay_window_v1"]
     if not 0 < capacity <= 0o40000 - base:
         raise ValueError("overlay window exceeds logical limit")
@@ -196,13 +195,13 @@ def build(args):
                         str(obj)], check=True)
         v = words(target)
         if len(v) < 4 or v[0] >> 18 != DXR:
-            raise ValueError("bad linked DXR2")
+            raise ValueError("bad linked DXR")
         length, bss = v[1] >> 18, v[1] & 0o77777
         entry = v[0] & HALF
         if not 0 < length <= limits.get(idx, cap):
             raise ValueError(f"{obj}: overlay length {length} exceeds allowed {limits.get(idx, cap)} (live tail)")
         if (entry >= length or bss or
-                v[2] != ((length << 18) | TX2) or
+                v[2] >> 18 != length or not 0 < (v[2] & HALF) <= 1024 or
                 len(v) != 3 + length + (length + 35) // 36 or
                 any(v[3 + length:])):
             raise ValueError("overlay must contain fixed-base TEXT only")
