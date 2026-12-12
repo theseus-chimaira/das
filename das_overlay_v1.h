@@ -27,10 +27,19 @@ struct das_overlay_v1 {
     unsigned int busy;   /* 0 idle, 1 parent, 2 leaf child */
 #ifdef DAS_OVL_STREAM_V2
     unsigned int cursor; /* exact next word, or HALF+1 if uncertain */
+#ifdef DAS_OVL_CHAIN_V32
+    unsigned int origin; /* current segment start in the file */
+    unsigned int total;  /* complete checked file length */
+#endif
 #endif
 };
 
-#ifdef DAS_OVL_STREAM_V2
+#if defined(DAS_OVL_CHAIN_V32) && !defined(DAS_OVL_STREAM_V2)
+#error Chained overlays require DOVL02
+#endif
+#ifdef DAS_OVL_CHAIN_V32
+#define DAS_OVERLAY_INIT_V1 { 0, 0, -1, 0U, 0U, 0U, 0U, 0U }
+#elif defined(DAS_OVL_STREAM_V2)
 #define DAS_OVERLAY_INIT_V1 { 0, 0, -1, 0U, 0U, 0U }
 #else
 #define DAS_OVERLAY_INIT_V1 { 0, 0, -1, 0U, 0U }
@@ -39,8 +48,20 @@ struct das_overlay_v1 {
 /* Initialize context with DAS_OVERLAY_INIT_V1 before first open.
  * Keep the read-only descriptor open
  * until close. Manifest must remain resident and immutable. */
+#ifdef DAS_OVL_CHAIN_V32
+/* Two independent DOVL02 segments in one file. Opening validates the
+ * complete length. The optional segment can be skipped entirely. A
+ * transition requires a completely consumed first segment and no live
+ * overlay frame; the old window remains pinned, caller-owned memory. */
+int das_overlay_open_chain_v32(struct das_overlay_v1 *s, kword_t *path,
+    const kword_t *manifest, kword_t *window, unsigned int capacity,
+    unsigned int tail);
+int das_overlay_next_v32(struct das_overlay_v1 *s, const kword_t *manifest,
+    kword_t *window, unsigned int capacity);
+#else
 int das_overlay_open_v1(struct das_overlay_v1 *s, kword_t *path,
     const kword_t *manifest, kword_t *window, unsigned int capacity);
+#endif
 int das_overlay_close_v1(struct das_overlay_v1 *s);
 
 /* Invoke an overlay with one word-pointer argument, returning its integer

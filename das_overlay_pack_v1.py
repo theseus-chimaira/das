@@ -8,6 +8,7 @@ The build must verify that the resident addresses did not change.
 """
 import argparse
 import hashlib
+import re
 from pathlib import Path
 import struct
 import subprocess
@@ -17,7 +18,6 @@ HALF = (1 << 18) - 1
 MAGIC = 0o445766542021
 STREAM_MAGIC = 0o445766542022
 DXR = 0o447062
-TX2 = 0o647022
 HEADER = 4
 RECORD = 4
 
@@ -57,40 +57,44 @@ def read_map(path):
     return result
 
 
-def write_manifest(path, values):
+def write_manifest(path, values, symbol="das_overlay_manifest_v1"):
     path.write_text(
-        "\t.data\n\t.globl das_overlay_manifest_v1\n"
-        "das_overlay_manifest_v1:\n" +
+        f"\t.data\n\t.globl {symbol}\n{symbol}:\n" +
         "".join(f"\t.word 0o{v:012o}\n" for v in values),
         encoding="ascii")
 
 
-def resident_layout(image, symbols, capacity, count, max_user_words):
-    """Check that the reserved logical range really belongs to resident BSS."""
+def resident_layout(image, symbols, capacity, count, max_user_words,
+                    dynamic=False, symbol="das_overlay_manifest_v1"):
+    """Verify a static BSS window or a reserved-at-startup BRK window."""
     v = words(image)
     if len(v) < 4 or v[0] >> 18 != DXR:
-        raise ValueError("resident must be a fixed-base DXR2")
+        raise ValueError("resident must be a fixed-base DXR")
     n, bss = v[1] >> 18, v[1] & 0o77777
-    if (v[2] & HALF) != TX2 or len(v) != 3 + n + (n + 35) // 36:
-        raise ValueError("invalid resident DXR2 extent")
+    if not 0 < (v[2] & HALF) <= 1024 or len(v) != 3 + n + (n + 35) // 36:
+        raise ValueError("invalid resident DXR extent")
     if any(v[3+n:]) or symbols.get("_start") != 0o20:
         raise ValueError("resident must be fixed at logical origin 020")
     if v[1] & (HALF ^ 0o77777) or v[2] >> 18 > n:
         raise ValueError("resident must be a private uncompressed image")
-    base = symbols["das_overlay_window_v1"]
-    manifest = symbols["das_overlay_manifest_v1"] - 0o20
-    if (not 0o20 + n <= base or base + capacity > 0o20 + n + bss or
-            not 0 <= manifest <= n - HEADER - count * RECORD):
-        raise ValueError("window/manifest outside resident reserved ranges")
+    manifest = symbols[symbol] - 0o20
+    if not 0 <= manifest <= n - HEADER - count * RECORD:
+        raise ValueError("manifest outside resident image")
+    rounded = (0o20 + n + bss + (v[2] & HALF) + 1023) & ~1023
+    base = rounded if dynamic else symbols["das_overlay_window_v1"]
+    if not 0 < capacity <= 0o40000 - base:
+        raise ValueError("overlay window exceeds logical limit")
+    if not dynamic and not 0o20 + n <= base <= 0o20 + n + bss - capacity:
+        raise ValueError("window outside resident BSS")
     for name, addr in symbols.items():
-        if name != "das_overlay_window_v1" and base <= addr < base + capacity:
+        if (dynamic or name != "das_overlay_window_v1") and base <= addr < base + capacity:
             raise ValueError("resident symbol overlaps window: " + name)
-    # Include origin and page rounding in this static limit. Kernel-side
-    # allocations and actual stack high water are separate guest tests.
-    rounded = (0o20 + n + bss + 1024 + 1023) & ~1023
-    if rounded > max_user_words:
-        raise ValueError(f"rounded resident extent {rounded} exceeds user budget {max_user_words}")
-    return v, manifest, rounded
+    # Dynamic code is above the complete initial extent, including
+    # the fixed EXEC stack. The caller must reserve it before heap use.
+    extent = (base + capacity + 1023) & ~1023 if dynamic else rounded
+    if extent > max_user_words:
+        raise ValueError(f"rounded resident extent {extent} exceeds user budget {max_user_words}")
+    return v, manifest, extent, base
 
 
 def live_tail_limits(args, count, capacity):
@@ -126,7 +130,7 @@ def verify(args):
     count, total = bundle[3] >> 18, bundle[3] & HALF
     capacity = bundle[2] & HALF
     if (not 1 <= count <= 16 or total != len(bundle) or
-            bundle[2] >> 18 != old_map["das_overlay_window_v1"]):
+            capacity == 0):
         raise ValueError("invalid bundle header")
     end = HEADER + count * RECORD
     if end >= total:
@@ -150,12 +154,15 @@ def verify(args):
     if pos != total:
         raise ValueError("unexpected bundle tail")
     manifest = bundle[:HEADER] + [v for rec in directory for v in rec]
-    old, start, rounded = resident_layout(args.resident_image, old_map,
-                                          capacity, count, args.max_user_words)
-    new, final_start, final_rounded = resident_layout(args.final_image,
-                                          new_map, capacity, count, args.max_user_words)
+    old, start, rounded, base = resident_layout(args.resident_image, old_map,
+                                          capacity, count, args.max_user_words,
+                                          args.dynamic_window, args.manifest_symbol)
+    new, final_start, final_rounded, final_base = resident_layout(args.final_image,
+                                          new_map, capacity, count, args.max_user_words,
+                                          args.dynamic_window, args.manifest_symbol)
     start += 3
-    if (final_start != start - 3 or rounded != final_rounded or
+    if (bundle[2] >> 18 != base or base != final_base or
+            final_start != start - 3 or rounded != final_rounded or
             len(old) != len(new) or any(old[start:start+end]) or
             new[start:start+end] != manifest or
             old[:start] != new[:start] or old[start+end:] != new[start+end:]):
@@ -166,14 +173,12 @@ def verify(args):
 
 def build(args):
     symbols = read_map(args.resident_map)
-    base = symbols["das_overlay_window_v1"]
     count = len(args.objects)
     cap = args.capacity
-    if not 1 <= count <= 16 or not 0o20 <= base < 0o40000:
-        raise ValueError("overlay count or base out of range")
-    if not 0 < cap <= 0o40000 - base:
-        raise ValueError("overlay window exceeds logical limit")
-    resident_layout(args.resident_image, symbols, cap, count, args.max_user_words)
+    if not 1 <= count <= 16:
+        raise ValueError("overlay count out of range")
+    _, _, _, base = resident_layout(args.resident_image, symbols, cap, count,
+        args.max_user_words, args.dynamic_window, args.manifest_symbol)
     args.out.mkdir(parents=True, exist_ok=False)
     limits = live_tail_limits(args, count, cap)
     order = stream_order(args, count)
@@ -190,13 +195,13 @@ def build(args):
                         str(obj)], check=True)
         v = words(target)
         if len(v) < 4 or v[0] >> 18 != DXR:
-            raise ValueError("bad linked DXR2")
+            raise ValueError("bad linked DXR")
         length, bss = v[1] >> 18, v[1] & 0o77777
         entry = v[0] & HALF
         if not 0 < length <= limits.get(idx, cap):
             raise ValueError(f"{obj}: overlay length {length} exceeds allowed {limits.get(idx, cap)} (live tail)")
         if (entry >= length or bss or
-                v[2] != ((length << 18) | TX2) or
+                v[2] >> 18 != length or not 0 < (v[2] & HALF) <= 1024 or
                 len(v) != 3 + length + (length + 35) // 36 or
                 any(v[3 + length:])):
             raise ValueError("overlay must contain fixed-base TEXT only")
@@ -227,7 +232,7 @@ def build(args):
     name = "DOVL02" if order is not None else "DOVL01"
     (args.out / name).write_bytes(pack(
         (manifest[:HEADER] if order is not None else manifest) + images))
-    write_manifest(args.out / "manifest-v1.s", manifest)
+    write_manifest(args.out / "manifest-v1.s", manifest, args.manifest_symbol)
     print(f"{name}: base={base:06o} capacity={cap} "
           f"overlays={count} file_words={offset} identity={identity:012o}")
 
@@ -242,6 +247,9 @@ def main():
     p.add_argument("--final-map", type=Path)
     p.add_argument("--final-image", type=Path)
     p.add_argument("--capacity", type=int)
+    p.add_argument("--dynamic-window", action="store_true",
+                   help="fixed base at initial rounded EXEC BRK, reserved by caller")
+    p.add_argument("--manifest-symbol", default="das_overlay_manifest_v1")
     p.add_argument("--stream-order",
                    help="DOVL02 physical payload order as comma-separated logical IDs")
     p.add_argument("--live-tail", action="append", default=[], metavar="INDEX:WORDS",
@@ -251,12 +259,14 @@ def main():
     p.add_argument("--out", type=Path)
     p.add_argument("objects", nargs="*", type=Path)
     a = p.parse_args()
+    if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", a.manifest_symbol):
+        p.error("invalid manifest symbol")
     if not 1024 <= a.max_user_words <= 16384 or a.max_user_words % 1024:
         p.error("user budget must be a whole 1K allocation within 16K")
     if a.placeholder is not None:
         if a.count is None or not 1 <= a.count <= 16 or a.objects:
             p.error("placeholder requires count 1..16 and no objects")
-        write_manifest(a.placeholder, [0] * (HEADER + RECORD * a.count))
+        write_manifest(a.placeholder, [0] * (HEADER + RECORD * a.count), a.manifest_symbol)
     elif a.verify_bundle is not None:
         if None in (a.resident_map, a.resident_image, a.final_map, a.final_image):
             p.error("verify requires old and final resident map/image")

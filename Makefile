@@ -22,7 +22,6 @@ NATIVE_DAS ?= ./das
 NATIVE_KCCFLAGS ?= -Pgnu99 -O -x=pdp6 -m=gas
 
 # Native DAS uses KCC with a resident dispatcher and six overlays.
-# The native profile omits the host-only peephole optimizer.
 SIXMD_CHECK ?= ${PDP10_PREFIX}/bin/sixmd-check
 MANUAL = DAS.SIXMD
 MANUALDIR ?= ${PDP10_PREFIX}/share/daimos/manual
@@ -81,7 +80,7 @@ ${NATIVE_BUILD_DIR}/das-overlay-loader-v1.s: das_overlay_v1.c das_overlay_v1.h $
 	${PDP10_KCC} ${NATIVE_KCCFLAGS} ${NATIVE_CPPFLAGS} -S $< -o $@
 
 ${NATIVE_BUILD_DIR}/das-overlay-loader-v1.dobj: ${NATIVE_BUILD_DIR}/das-overlay-loader-v1.s das
-	${NATIVE_DAS} -F -C -O $@ $<
+	${NATIVE_DAS} -C -O $@ $<
 
 # DOVL02 uses inline checked records and a known file cursor.
 ${NATIVE_BUILD_DIR}/das-overlay-loader-v2.s: das_overlay_v1.c das_overlay_v1.h ${PDP10_KCC}
@@ -89,7 +88,7 @@ ${NATIVE_BUILD_DIR}/das-overlay-loader-v2.s: das_overlay_v1.c das_overlay_v1.h $
 	${PDP10_KCC} ${NATIVE_KCCFLAGS} ${NATIVE_CPPFLAGS} -DDAS_OVL_STREAM_V2 -S $< -o $@
 
 ${NATIVE_BUILD_DIR}/das-overlay-loader-v2.dobj: ${NATIVE_BUILD_DIR}/das-overlay-loader-v2.s das
-	${NATIVE_DAS} -F -C -O $@ $<
+	${NATIVE_DAS} -C -O $@ $<
 
 # Independently linked native stages; strict 14K user extent gate.
 NATIVE_OVERLAY_WINDOW ?= 10048
@@ -118,7 +117,7 @@ $(addprefix ${NATIVE_OVERLAY_DIR}/,$(addsuffix -v1.s,${NATIVE_OVERLAY_NAMES})): 
 	printf '\n\t.entry das_%s_entry_v1\n' '$*' >> $@
 
 ${NATIVE_OVERLAY_DIR}/%-v1.dobj: ${NATIVE_OVERLAY_DIR}/%-v1.s das
-	${NATIVE_DAS} -F -C -L ${NATIVE_OVERLAY_DIR}/$*-v1.labels -O $@ $<
+	${NATIVE_DAS} -C -L ${NATIVE_OVERLAY_DIR}/$*-v1.labels -O $@ $<
 
 ${NATIVE_OVERLAY_DIR}/placeholder-v1.s: das_overlay_pack_v1.py
 	mkdir -p ${NATIVE_OVERLAY_DIR}
@@ -147,7 +146,7 @@ publish-native-v19:
 	    --resident-map ${NATIVE_OVERLAY_DIR}/resident-pre-v1.map \
 	    --resident-image ${NATIVE_OVERLAY_DIR}/resident-pre-v1.dxr \
 	    --dlink ${PDP10_DLINK} --out "$$work/overlays" ${NATIVE_OVERLAY_OBJS}; \
-	${NATIVE_DAS} -F -C -O "$$work/manifest-v19.dobj" "$$work/overlays/manifest-v1.s"; \
+	${NATIVE_DAS} -C -O "$$work/manifest-v19.dobj" "$$work/overlays/manifest-v1.s"; \
 	${PDP10_DLINK} --daimos-uuo-relax -b 020 -o "$$work/das-overlay-v19.dxr" \
 	    -M "$$work/das-overlay-v19.map" ${NATIVE_COMMON_OBJS} \
 	    ${NATIVE_OVERLAY_DIR}/resident-v1.dobj ${NATIVE_BUILD_DIR}/das-overlay-loader-v2.dobj \
@@ -168,15 +167,15 @@ publish-native-v19:
 
 ${NATIVE_BUILD_DIR}/crt0-v1.dobj: ${DAIMOS_REPO}/userland/libc/crt0.s das
 	mkdir -p ${NATIVE_BUILD_DIR}
-	${NATIVE_DAS} -F -C -O $@ $<
+	${NATIVE_DAS} -C -O $@ $<
 
 ${NATIVE_BUILD_DIR}/syscall-v1.dobj: ${DAIMOS_REPO}/userland/libc/syscall.s das
 	mkdir -p ${NATIVE_BUILD_DIR}
-	${NATIVE_DAS} -F -C -O $@ $<
+	${NATIVE_DAS} -C -O $@ $<
 
 ${NATIVE_BUILD_DIR}/syscall-helpers-v1.dobj: ${DAIMOS_REPO}/userland/libc/syscall_helpers.s das
 	mkdir -p ${NATIVE_BUILD_DIR}
-	${NATIVE_DAS} -F -C -O $@ $<
+	${NATIVE_DAS} -C -O $@ $<
 
 install: all
 	$(MAKE) install-built-v1

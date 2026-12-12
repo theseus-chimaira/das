@@ -43,8 +43,7 @@ The native build publishes `das.dxr` and `DOVL02` only after a strict
 Native V19 requires KCC with the dynamic-frame aggregate-return ABI
 correction (2026-12-06). KCC compiles the resident dispatcher and six overlays. DOVL02 stores
 main overlays in execution order with inline checked records. DLINK links
-them against the current DAIMOS ABI. The native profile omits the
-host-only optimizer. Install the matching pair:
+them against the current DAIMOS ABI. Install the matching pair:
 
 - `/OPTION/BASE/EXEC/DAS`
 - `/OPTION/BASE/LIBEXEC/DAS/DOVL02`
@@ -67,7 +66,7 @@ it with `sixmd-check`. See `STATUS.md` for measured memory and tests.
 The canonical public interface is:
 
 """TEXT
-das [-C] [-B OR -K] [-A OR -S] [-F] [-M] [-L OUT.LABELS] -O OUTPUT INPUT
+das [-C] [-B OR -K] [-A OR -S] [-M] [-L OUT.LABELS] -O OUTPUT INPUT
 """
 
 Important options:
@@ -85,8 +84,7 @@ Important options:
   S6REC filesystem representation.
 - "-A" forces ordinary ASCII source input and "-S" forces S6REC input.  These
   are compatibility/diagnostic overrides; normal builds should omit both.
-- "-F" enables the peephole/folding optimizer in host builds.  Resident DAS
-  accepts it for command-line compatibility but does not compile the optimizer.
+- "-F" is obsolete and accepted as a no-op for compatibility in both builds.
 - "-P" is implemented by the host assembler but is not implemented by the
   DAIMOS-resident driver.  Resident DAS uses a private file-backed intermediate store within
   one process; no native EXEC phase chain.
@@ -95,12 +93,11 @@ Important options:
 - "-O FILE" selects the output file.
 
 DAS uses uppercase short options only. "-O FILE" always selects the output
-file.  Host DAS uses "-F" to enable optimization; resident DAS accepts "-F"
-as a compatibility no-op.  Input storage format is not part of the assembly
+file.  Neither build rewrites or removes machine instructions. The legacy GCC
+interface also accepts its former optimization switch as a no-op.  Input storage format is not part of the assembly
 language and normally requires no command-line selection.
 
-DOBJ mode is linked by "DLINK" from "PDP10-TOOLS". "-C" and "-F" may be used
-together; optimized DOBJ output retains the required relocation records.
+DOBJ mode is linked by "DLINK" from "PDP10-TOOLS".
 
 ## Source language
 

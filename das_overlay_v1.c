@@ -28,6 +28,101 @@ static kword_t overlay_checksum_v1(const kword_t *p, unsigned int n)
     return h;
 }
 
+#ifdef DAS_OVL_CHAIN_V32
+static int overlay_layout_v1(const kword_t *m, kword_t *window,
+    unsigned int capacity)
+{
+    unsigned int count, base;
+
+    if (m == 0 || window == 0 || m[0] != DAS_OVL_MAGIC_V1)
+        return -1;
+    base = (unsigned int)(m[2] >> 18U);
+    count = (unsigned int)(m[3] >> 18U);
+    if (count == 0U || count > DAS_OVL_MAX_COUNT_V1 ||
+        capacity == 0U || capacity != (m[2] & DAS_OVL_HALF_V1) ||
+        base < 020U || base >= 040000U || capacity > 040000U - base ||
+        base != ((kword_t)window & DAS_OVL_HALF_V1) ||
+        (m[3] & DAS_OVL_HALF_V1) <=
+            DAS_OVL_HEADER_V1 + count * DAS_OVL_RECORD_V1)
+        return -1;
+    return 0;
+}
+
+static int overlay_header_v1(int fd, const kword_t *m)
+{
+    kword_t h[DAS_OVL_HEADER_V1];
+    unsigned int i;
+
+    if (overlay_read_v1(fd, h, DAS_OVL_HEADER_V1) != 0)
+        return -1;
+    for (i = 0U; i < DAS_OVL_HEADER_V1; ++i)
+        if (h[i] != m[i])
+            return -1;
+    return 0;
+}
+
+int das_overlay_open_chain_v32(struct das_overlay_v1 *s, kword_t *path,
+    const kword_t *m, kword_t *window, unsigned int capacity,
+    unsigned int tail)
+
+{
+    unsigned int total;
+    int fd;
+
+    if (s->busy || s->fd >= 0)
+        return -1;
+    s->active = 0U;
+    s->manifest = m;
+    s->window = window;
+    if (overlay_layout_v1(m, window, capacity) != 0)
+        return -1;
+    total = (unsigned int)(m[3] & DAS_OVL_HALF_V1);
+    if (tail > DAS_OVL_HALF_V1 - total)
+        return -1;
+    total += tail;
+    s->total = total;
+    s->origin = 0U;
+    fd = dsys_open(path, SYS_O_RDONLY);
+    if (fd < 0)
+        return -1;
+    if (overlay_header_v1(fd, m) != 0 ||
+        dsys_seek(fd, 0UL, SYS_SEEK_END) != total)
+        goto fail;
+    s->fd = fd;
+#ifdef DAS_OVL_STREAM_V2
+    s->cursor = total;
+#endif
+    return 0;
+fail:
+    (void)dsys_close(fd);
+    return -1;
+}
+
+int das_overlay_next_v32(struct das_overlay_v1 *s, const kword_t *m,
+    kword_t *window, unsigned int capacity)
+{
+    unsigned int end;
+
+    if (s->busy || s->fd < 0 || s->origin != 0U || !s->active ||
+        overlay_layout_v1(m, window, capacity) != 0)
+        return -1;
+    end = (unsigned int)(s->manifest[3] & DAS_OVL_HALF_V1);
+    if (s->cursor != end || end >= s->total ||
+        (m[3] & DAS_OVL_HALF_V1) != s->total - end)
+        return -1;
+    /* The next header is already under the file cursor. On failure
+     * retain the old window, but invalidate cursor knowledge. */
+    s->cursor = (unsigned int)DAS_OVL_HALF_V1 + 1U;
+    if (overlay_header_v1(s->fd, m) != 0)
+        return -1;
+    s->manifest = m;
+    s->window = window;
+    s->origin = end;
+    s->cursor = DAS_OVL_HEADER_V1;
+    s->active = 0U;
+    return 0;
+}
+#else
 int das_overlay_open_v1(struct das_overlay_v1 *s, kword_t *path,
     const kword_t *m, kword_t *window, unsigned int capacity)
 {
@@ -71,6 +166,8 @@ fail:
     (void)dsys_close(fd);
     return -1;
 }
+
+#endif
 
 int das_overlay_close_v1(struct das_overlay_v1 *s)
 {
@@ -122,7 +219,12 @@ static int overlay_replace_v1(struct das_overlay_v1 *s, unsigned int id)
     pos = (unsigned int)r[0] - DAS_OVL_RECORD_V1;
     i = s->cursor;
     s->cursor = (unsigned int)DAS_OVL_HALF_V1 + 1U;
+#ifdef DAS_OVL_CHAIN_V32
+    if (i != pos && dsys_seek(s->fd, (kword_t)(s->origin + pos),
+            SYS_SEEK_SET) != s->origin + pos)
+#else
     if (i != pos && dsys_seek(s->fd, (kword_t)pos, SYS_SEEK_SET) != pos)
+#endif
         return -1;
     if (overlay_read_v1(s->fd, disk, DAS_OVL_RECORD_V1) != 0)
         return -1;

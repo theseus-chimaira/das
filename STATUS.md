@@ -1,5 +1,21 @@
 # DAS current status
 
+
+## 2026-12-10: Instruction optimizer removal V1
+
+Removed the host peephole/folding optimizer, instruction-rewrite state,
+optimizer-specific private phase records and pending-instruction barriers.
+Host and native DAS retain the obsolete -F option as a no-op; the legacy
+GCC optimization option is also a no-op. No opcode or relocation changes.
+Host executable text: DAS 135439 -> 107375 bytes; DAS2 76615 -> 59614 bytes.
+137 fixtures across five modes: 538 successful exact image/object and
+label comparisons, 147 matched rejections, no mismatches. Former optimizer
+fixtures are now checked against frozen unoptimized output: 264 checks PASS.
+Fast assembler, S6FILTER, phase transport and DOBJ/DARC/DLINK integration
+PASS. Native resident/overlay build with current local overlay sources
+passes the 14336-word rounded user-extent gate. Native guest execution,
+production installation and full DAIMOS rebuild not performed.
+
 ## 2026-12-06: DAS V19 shared key and stage closure
 
 Removed unused native memmove and emit literal membership code.
@@ -711,11 +727,9 @@ DXR is the default directly loadable output.
 global definitions, unresolved global imports, and RH18/LH18 relocation forms.
 DOBJ objects are consumed by "DLINK".
 
-DOBJ supports host-build "-F" optimization.  Optimizer word rewrites share the normal optimizer path
-and update DOBJ relocation records when an operand relocation is replaced or
-removed.  Rewrites that only change opcode or accumulator fields preserve the
-existing object relocation.  DOBJ still rejects "-P" because it is not
-processed through the normal two-phase DXR path.
+DOBJ preserves source instructions and their relocation records without
+instruction rewriting. DOBJ still rejects "-P" because it does not use
+the normal two-phase DXR path.
 
 DXR readers mask reserved purity flag bits from the BSS size.  Purity may be
 pure, impure, or unknown; unknown is not treated as pure.
@@ -758,28 +772,12 @@ expansion store.  Includes are supported inside repeated bodies.  Conditionals
 may not cross macro or repetition expansion boundaries.  Nested iterators may
 shadow an outer iterator name; the outer value resumes after the inner ".ENDR".
 
-## Optimizer
+## Instruction emission
 
-Host-build "-F" enables the bounded peephole/folding optimizer for DXR and
-DOBJ output.  Resident DAS accepts "-F" for interface compatibility but does
-not include the optimizer.  "-O FILE" selects the output path.
-The optimizer includes local value/move/halfword folds, relocation-aware store
-forwarding, JRST-to-next-label removal, and conditional jump/JRST inversion:
-
-"""TEXT
-JUMPN 1,L1
-JRST L2
-L1:
-"""
-
-May become the one-word equivalent "JUMPE 1,L2" followed by "L1:".  The
-transform preserves DOBJ relocation identity.
-
-A more general skip/JRST/one-instruction fold was investigated but is not
-implemented: it requires an additional relocation-aware instruction lookahead
-and insert/shift path for a small code-size return.  DAS deliberately keeps the
-optimizer bounded and simple instead.  ADDI/SUBI-plus-jump to AOJ/SOJ is also
-not a general peephole because PDP-6 flag semantics can differ.
+The host instruction optimizer has been removed. Both host and resident DAS
+assemble source instructions without peephole rewriting or instruction deletion.
+The former -F option is accepted without effect. Old optimized private phase
+streams are rejected. DOBJ and DXR formats are unchanged.
 
 ## Known language limitations
 

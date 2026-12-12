@@ -7,9 +7,6 @@
 
 #ifdef DAS_HOST
 #define _POSIX_C_SOURCE 200809L
-#define DAS_ENABLE_OPTIMIZER 1
-#else
-#define DAS_ENABLE_OPTIMIZER 0
 #endif
 /* das - DAIMOS DXR V1 assembler, first cut. */
 #ifdef DAS_NATIVE
@@ -81,8 +78,6 @@ typedef unsigned long long das_word_t;
 #define DAS_SYM_KIND_VIS 030
 #define DAS_SYM_KIND_MASK 030
 
-#define DAS_OPT_GUARD_NEXT 01U
-#define DAS_OPT_GUARD_XCT_TABLE 02U
 #define DAS_RELOC_NONE 0
 #define DAS_RELOC_ADDR18 1
 #define DAS_OBJ_RELOC_LOCAL_RH18 1
@@ -1698,23 +1693,6 @@ static const das_word_t das_op_info_six[] = {
     DAS_W(0002305144335),
     DAS_W(0001557032000) /* SKIPLE, XMOVEI (0415, nonbase), unused */
 };
-#elif DAS_ENABLE_OPTIMIZER
-/* Pass 1 needs exact skip classification, but not the complete opcode
- * encoding table.  One bit per sorted mnemonic preserves optimizer semantics
- * while avoiding phase-2-only encoding metadata in the resident image. */
-static const das_word_t das_op_skip_bits[] = {
-    DAS_W(000000000000),
-    DAS_W(001703640003),
-    DAS_W(737760000000),
-    DAS_W(000000000000),
-    DAS_W(000000000001),
-    DAS_W(743777777777),
-    DAS_W(777777400037),
-    DAS_W(400000000000),
-    DAS_W(000000000000),
-    DAS_W(000000000037),
-    DAS_W(140000000600)
-};
 #endif
 #endif
 #if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 1 || DAS_NATIVE_STAGE == 2 || DAS_NATIVE_STAGE == 3 || DAS_NATIVE_STAGE == 4 || DAS_NATIVE_STAGE == 5
@@ -1803,7 +1781,7 @@ static int lookup_op_key5(das_word_t m, int *nonbase)
 }
 #endif /* native stage */
 #ifndef DAS_NATIVE
-/* Host-side optimizer and macro validation still pass six-bit packed
+/* Host-side macro validation still passes six-bit packed
  * mnemonic values to lookup_op_mn().  Preserve that interface and
  * convert to the new five-bit key only at this boundary.  Native
  * phase 2 calls lookup_op_key5() directly without resident overhead. */
@@ -2060,10 +2038,6 @@ static das_word_t das_enc_mem(unsigned int op, unsigned int ac, int ind, int xr,
 #if !defined(DAS_NATIVE_STAGE)
 static void das_bitmap_set(das_word_t *map, unsigned int off) { map[off / 36U] |= (DAS_W(1) << (35U - (off % 36U))); }
 #endif /* native stage */
-#if DAS_ENABLE_OPTIMIZER
-static void das_bitmap_clear(das_word_t *map, unsigned int off) { map[off / 36U] &= ~(DAS_W(1) << (35U - (off % 36U))); }
-static int das_bitmap_get(das_word_t *map, unsigned int off) { return (map[off / 36U] & (DAS_W(1) << (35U - (off % 36U)))) != 0; }
-#endif
 #endif
 
 #if defined(DAS_NATIVE_SELFTEST)
@@ -2111,17 +2085,18 @@ int das_native_assemble_mem(const struct das_nrec *src,
     image_words = loc;
     if (image_words == 0) return 12;
     reloc_words = (image_words + 35U) / 36U;
-    if (outmax < 2U + image_words + reloc_words) return 30;
+    if (outmax < 3U + image_words + reloc_words) return 30;
 
     out[0] = DAS_WORD(DAS_MAGIC_DXR, 0);
     out[1] = DAS_WORD(image_words, bss);
-    for (i = 0; i < image_words + reloc_words; i++) out[2U + i] = 0;
-    relbase = 2U + image_words;
+    out[2] = DAS_WORD(image_words, 1024U);
+    for (i = 0; i < image_words + reloc_words; i++) out[3U + i] = 0;
+    relbase = 3U + image_words;
 
     loc = 0;
     for (i = 0; src[i].kind != DAS_NREC_END; i++) {
         if (src[i].kind == DAS_NREC_LABEL || src[i].kind == DAS_NREC_BSS) continue;
-        outp = 2U + loc;
+        outp = 3U + loc;
         if (src[i].kind == DAS_NREC_OP_SYM) {
             if (src[i].arg >= DAS_NMAX_SYM || symv[src[i].arg] == DAS_HALF_MASK) return 20;
             out[outp] = das_enc_mem(src[i].op, src[i].ac, 0, 0,
@@ -2138,7 +2113,7 @@ int das_native_assemble_mem(const struct das_nrec *src,
         loc++;
     }
 
-    *outwords = 2U + image_words + reloc_words;
+    *outwords = 3U + image_words + reloc_words;
     return 0;
 }
 
@@ -2159,6 +2134,7 @@ int das_native_selftest(void)
     static const das_word_t expect[] = {
         DAS_WORD(DAS_W(0447062), 0),
         DAS_WORD(4, 5),
+        DAS_WORD(4, 1024U),
         DAS_W(0201040000002),
         DAS_W(0254000000003),
         DAS_W(0000000123456),
@@ -2323,17 +2299,6 @@ struct das_parsed_line {
     char *rest;
     char key[DAS_MAX_NAME + 1];
     enum das_token token;
-#if DAS_ENABLE_OPTIMIZER
-    das_word_t mnemonic;
-    unsigned int operand_ac;
-    unsigned int operand_reg;
-    das_word_t operand_integer;
-    char *operand;
-    int has_operand_ac;
-    int operand_is_reg;
-    int operand_is_integer;
-    int operand_integer_negative;
-#endif
     int was_pseudo;
 };
 #define DAS_MAX_COND_DEPTH 18U
@@ -2390,40 +2355,6 @@ struct asmctx {
     unsigned int peak_work_words;
     unsigned int parser_classifications;
     unsigned int parser_token_probes;
-#endif
-#if DAS_ENABLE_OPTIMIZER
-    unsigned int opt_window_len;
-    unsigned int opt_value[16];
-    unsigned int opt_prev_move;
-    unsigned int opt_prev_move_ac;
-    unsigned int opt_prev_zero;
-    unsigned int opt_prev_zero_ac;
-    unsigned int opt_prev_immediate;
-    unsigned int opt_prev_immediate_ac;
-    unsigned int opt_prev_immediate_value;
-    unsigned int opt_prev_movei_any;
-    unsigned int opt_prev_movei_any_ac;
-    unsigned int opt_prev_deadwrite;
-    unsigned int opt_prev_deadwrite_ac;
-    unsigned int opt_prev_forward_move;
-    unsigned int opt_prev_forward_move_ac;
-    unsigned int opt_pending_push;
-    unsigned int opt_pending_push_temp;
-    unsigned int opt_pending_push_ac;
-    unsigned int opt_pending_push_kind;
-    unsigned int opt_prev_store;
-    unsigned int opt_prev_store_ac;
-    das_word_t opt_prev_store_ea;
-    int opt_prev_store_reloc;
-    unsigned int opt_prev_mem;
-    unsigned int opt_prev_mem_ac;
-    char opt_prev_mem_ea[DAS_MAX_LINE];
-    unsigned int opt_prev_lshr;
-    unsigned int opt_prev_lshr_ac;
-    unsigned int opt_prev_lshr_count;
-    unsigned int opt_skip_next;
-    unsigned int opt_current_may_be_skipped;
-    unsigned int opt_relative_seen;
 #endif
     char entry_name[DAS_MAX_NAME + 1];
     int object_mode;
@@ -2498,9 +2429,6 @@ struct host_word_input {
 };
 
 static unsigned int sec_base(struct asmctx *c, int sec);
-#if DAS_ENABLE_OPTIMIZER
-static int das_optimize;
-#endif
 #if !defined(DAS_PHASE2_PROGRAM) && !defined(DAS_NATIVE_PHASE2_ONLY)
 #ifdef DAS_NATIVE
 DAS_STAGE_VAR int das_object_mode;
@@ -2525,17 +2453,12 @@ static int das_object_mode;
 #define DAS_IR_TYPE_MASK 077U
 #define DAS_IR_COUNT_MASK DAS_W(07777777777)
 #define DAS_IR_LINE 1U
-#define DAS_IR_RESET 2U
-#define DAS_IR_GUARD 3U
 #define DAS_PHASE_STATE 4U
 #define DAS_PHASE_SYMBOLS 5U
 #define DAS_PHASE_LITERALS 6U
 #define DAS_PHASE_LINES 7U
 #define DAS_PHASE_END 8U
-/* Host-only IR record: keep this source word at its relative position. */
-#define DAS_IR_LAYOUT_LINE 9U
 #define DAS_PHASE_STATE_WORDS 16U
-#define DAS_PHASE_F_OPTIMIZE 000001U
 #define DAS_PHASE_F_STRICT_BASE 000002U
 #define DAS_PHASE_F_KERNEL 000004U
 #define DAS_PHASE_F_OBJECT 000010U
@@ -2557,7 +2480,7 @@ struct das_exp_frame_v1 {
     unsigned int rept_depth : 4;
     unsigned int iter_depth : 4;
     unsigned int cond_depth : 5;
-    unsigned int reset_after : 1;
+
     union {
         struct {
             FILE *file;
@@ -2640,9 +2563,8 @@ DAS_STAGE_VAR char das_native_tmp[DAS_MAX_LINE];
 DAS_STAGE_VAR das_word_t das_native_output_buffer[DAS_OUTPUT_BUFFER_WORDS];
 #endif
 static das_word_t das_native_phase_input[DAS_WORD_INPUT_BUFFER];
-/* DASIR2 line payloads must not share the output queue.  pass2_line() may
- * leave optimized machine words buffered across source lines, so decoding
- * the next source record into that same storage corrupts pending output. */
+/* Phase line payloads must not share the output queue: decoding the
+ * next source record could corrupt pending output. */
 #ifdef DAS_NATIVE_STAGE
 #define das_native_phase_line das_native_rept_record
 #else
@@ -4346,31 +4268,6 @@ static void add_sym(struct asmctx *c, const char *name, int sec,
 
 /* Indexed XCT can enter any word in its target table.  Keep a distinct
  * spill-backed marker namespace so this information costs no fixed RAM. */
-#if DAS_ENABLE_OPTIMIZER
-static das_word_t indexed_xct_hash(const char *name)
-{
-    return das_mask36(sym_hash(name) ^ DAS_W(0252525252525));
-}
-
-static int find_indexed_xct_marker(struct asmctx *c, const char *name)
-{
-    struct sym found;
-
-    if (!find_sym_hashed(c, name, indexed_xct_hash(name), &found))
-        return 0;
-    return (found.sec & DAS_SYM_KIND_MASK) == DAS_SYM_KIND_VIS;
-}
-
-#if !defined(DAS_NATIVE_PHASE2_ONLY)
-static void mark_indexed_xct_target(struct asmctx *c, const char *name)
-{
-    if (find_indexed_xct_marker(c, name))
-        return;
-    add_sym_hashed(c, name, indexed_xct_hash(name),
-        DAS_SEC_ABS | DAS_SYM_KIND_VIS, DAS_W(0));
-}
-#endif
-#endif
 
 #if !defined(DAS_NATIVE_PHASE2_ONLY)
 #if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 1 || DAS_NATIVE_STAGE == 5
@@ -5538,44 +5435,9 @@ parse_expr_integer_base(char **pp, das_word_t *value, int default_base)
 }
 #endif /* native stage */
 
-#if DAS_ENABLE_OPTIMIZER
-static __inline__ int parse_expr_integer(char **pp, das_word_t *value)
-{
-    return parse_expr_integer_base(pp, value, 8);
-}
-#endif
 
 static int parse_octal_field(const char **pp, unsigned int *ac, unsigned int limit);
 
-#if DAS_ENABLE_OPTIMIZER
-static int opt_move_literal_immediate(struct das_parsed_line *parsed,
-                                      unsigned int *ac, unsigned int *value)
-{
-    char *p;
-    das_word_t v;
-
-    if (!das_optimize || parsed->token != DAS_TOK_OTHER ||
-        parsed->mnemonic != DAS_OP4('M','O','V','E'))
-        return 0;
-    if (!parsed->has_operand_ac)
-        return 0;
-    *ac = parsed->operand_ac;
-    p = parsed->operand;
-    if (*p++ != '[')
-        return 0;
-    p = skipws(p);
-    if (*p == '-' || parse_expr_integer(&p, &v) != 0 ||
-        v > DAS_W(0777777))
-        return 0;
-    p = skipws(p);
-    if (*p++ != ']')
-        return 0;
-    if (*skipws(p) != 0)
-        return 0;
-    *value = (unsigned int)v;
-    return 1;
-}
-#endif
 
 struct expr_state {
     struct asmctx *c;
@@ -7088,17 +6950,6 @@ static int parse_line_head(struct asmctx *c, char *line,
     parsed->rest = 0;
     parsed->key[0] = 0;
     parsed->token = DAS_TOK_OTHER;
-#if DAS_ENABLE_OPTIMIZER
-    parsed->mnemonic = 0;
-    parsed->operand_ac = 0U;
-    parsed->operand_reg = 0U;
-    parsed->operand_integer = 0;
-    parsed->operand = 0;
-    parsed->has_operand_ac = 0;
-    parsed->operand_is_reg = 0;
-    parsed->operand_is_integer = 0;
-    parsed->operand_integer_negative = 0;
-#endif
     parsed->was_pseudo = 0;
     p = skipws(line);
     if (*p == 0 || *p == ';')
@@ -7166,36 +7017,6 @@ static int parse_line_head(struct asmctx *c, char *line,
     parsed->rest = skipws(p + i + parsed->was_pseudo);
 #endif
 
-#if DAS_ENABLE_OPTIMIZER
-    if (parsed->token == DAS_TOK_OTHER) {
-        const char *op;
-
-        parsed->mnemonic = sixbit_mn(parsed->key);
-        op = parsed->rest;
-        if (parse_octal_field(&op, &parsed->operand_ac, 017U) && *op == ',') {
-            const char *rhs;
-
-            parsed->has_operand_ac = 1;
-            parsed->operand = skipws((char *)op + 1);
-            rhs = parsed->operand;
-            if (parse_octal_field(&rhs, &parsed->operand_reg, 017U) && *rhs == 0)
-                parsed->operand_is_reg = 1;
-            {
-                char *ip;
-                das_word_t iv;
-
-                ip = parsed->operand;
-                parsed->operand_integer_negative = *ip == '-';
-                if (*ip == '-' || *ip == '+')
-                    ip++;
-                if (parse_expr_integer(&ip, &iv) == 0 && *skipws(ip) == 0) {
-                    parsed->operand_is_integer = 1;
-                    parsed->operand_integer = iv;
-                }
-            }
-        }
-    }
-#endif
 #ifndef DAS_NATIVE_STAGE
     c->parser_classifications++;
 #endif
@@ -7349,27 +7170,6 @@ fail:
 #endif /* native stage */
 #endif
 
-#if DAS_ENABLE_OPTIMIZER
-static void opt_reset(struct asmctx *c)
-{
-    unsigned int i;
-
-    c->opt_window_len = 0U;
-    c->opt_prev_move = 0U;
-    c->opt_prev_zero = 0U;
-    c->opt_prev_immediate = 0U;
-    c->opt_prev_movei_any = 0U;
-    c->opt_prev_deadwrite = 0U;
-    c->opt_prev_forward_move = 0U;
-    c->opt_pending_push = 0U;
-    c->opt_pending_push_kind = 0U;
-    c->opt_prev_mem = 0U;
-    c->opt_prev_store = 0U;
-    c->opt_prev_lshr = 0U;
-    for (i = 0U; i < 16U; i++)
-        c->opt_value[i] = i;
-}
-#endif
 
 #if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 3 || DAS_NATIVE_STAGE == 4
 static int parse_octal_field(const char **pp, unsigned int *ac, unsigned int limit)
@@ -7400,1061 +7200,6 @@ static int parse_octal_field(const char **pp, unsigned int *ac, unsigned int lim
 }
 #endif /* native stage */
 
-#if DAS_ENABLE_OPTIMIZER
-static int opt_reg_pair(struct das_parsed_line *parsed, das_word_t *mn,
-                        unsigned int *dst, unsigned int *src)
-{
-    if (parsed->token != DAS_TOK_OTHER || !parsed->has_operand_ac ||
-        !parsed->operand_is_reg)
-        return 0;
-    *dst = parsed->operand_ac;
-    *src = parsed->operand_reg;
-    *mn = parsed->mnemonic;
-    return 1;
-}
-
-static int opt_ac_integer(struct das_parsed_line *parsed, das_word_t *mn,
-                          unsigned int *ac, das_word_t *value)
-{
-    if (parsed->token != DAS_TOK_OTHER || !parsed->has_operand_ac ||
-        !parsed->operand_is_integer)
-        return 0;
-    *ac = parsed->operand_ac;
-    /* Immediate instructions consume the encoded Y field, not the
-     * source magnitude.  Apply the unary sign and the same 18-bit mask
-     * as parse_ea.  Signed shift-count consumers use the separate
-     * opt_ac_signed_integer interface. */
-    *value = DAS_MASK18(parsed->operand_integer_negative
-        ? DAS_W(0) - parsed->operand_integer : parsed->operand_integer);
-    *mn = parsed->mnemonic;
-    return 1;
-}
-
-static int opt_ac_signed_integer(struct das_parsed_line *parsed,
-                                 das_word_t *mn, unsigned int *ac,
-                                 int *negative, das_word_t *value)
-{
-    if (parsed->token != DAS_TOK_OTHER || !parsed->has_operand_ac ||
-        !parsed->operand_is_integer)
-        return 0;
-    *ac = parsed->operand_ac;
-    *negative = parsed->operand_integer_negative;
-    *value = parsed->operand_integer;
-    *mn = parsed->mnemonic;
-    return 1;
-}
-
-static int opt_direct_move(struct das_parsed_line *parsed,
-                           unsigned int *dst, unsigned int *src)
-{
-    das_word_t mn;
-
-    return opt_reg_pair(parsed, &mn, dst, src) &&
-        mn == DAS_OP4('M','O','V','E');
-}
-
-static int opt_any_movei(struct das_parsed_line *parsed,
-                         unsigned int *dst)
-{
-
-    if (parsed->token != DAS_TOK_OTHER || parsed->mnemonic != DAS_OP5('M','O','V','E','I'))
-        return 0;
-    if (!parsed->has_operand_ac)
-        return 0;
-    *dst = parsed->operand_ac;
-    return *parsed->operand != 0;
-}
-
-static int opt_direct_movei(struct das_parsed_line *parsed,
-                            unsigned int *dst, unsigned int *value)
-{
-    das_word_t mn;
-    das_word_t v;
-
-    if (!opt_ac_integer(parsed, &mn, dst, &v) ||
-        mn != DAS_OP5('M','O','V','E','I') || v > DAS_HALF_MASK)
-        return 0;
-    *value = (unsigned int)v;
-    return 1;
-}
-
-static int opt_direct_setz(struct das_parsed_line *parsed,
-                           unsigned int *dst)
-{
-    if (parsed->token != DAS_TOK_OTHER ||
-        parsed->mnemonic != DAS_OP4('S','E','T','Z') ||
-        !parsed->has_operand_ac || parsed->operand == 0 ||
-        *parsed->operand != 0)
-        return 0;
-    *dst = parsed->operand_ac;
-    return 1;
-}
-
-#define DAS_OPT_FOLD_NONE 0
-#define DAS_OPT_FOLD_HLRZ 1
-#define DAS_OPT_FOLD_HRLZ 2
-#define DAS_OPT_FOLD_HRRZ 3
-
-static int opt_halfword_fold(struct asmctx *c,
-                             struct das_parsed_line *parsed)
-{
-    das_word_t v;
-    das_word_t m;
-    unsigned int ac;
-    int negative;
-
-    if (!das_optimize || parsed->label != 0 || !c->opt_prev_move ||
-        !opt_ac_signed_integer(parsed, &m, &ac, &negative, &v) ||
-        ac != c->opt_prev_move_ac)
-        return DAS_OPT_FOLD_NONE;
-    if (m == DAS_OP4('A','N','D','I')) {
-        if (negative || v != DAS_W(0777777))
-            return DAS_OPT_FOLD_NONE;
-        return DAS_OPT_FOLD_HRRZ;
-    }
-    if (m != DAS_OP3('L','S','H') || v != DAS_W(022))
-        return DAS_OPT_FOLD_NONE;
-    return negative ? DAS_OPT_FOLD_HLRZ : DAS_OPT_FOLD_HRLZ;
-}
-
-static int opt_operand_uses_dot(const char *s)
-{
-    const char *p;
-
-    for (p = s; *p != 0; p++) {
-        int prev_name;
-        int next_name;
-
-        if (*p != '.')
-            continue;
-        prev_name = p != s &&
-            (isalnum((unsigned char)p[-1]) || p[-1] == '_' || p[-1] == '$' ||
-             p[-1] == '.');
-        next_name = isalnum((unsigned char)p[1]) || p[1] == '_' ||
-            p[1] == '$' || p[1] == '.';
-        if (!prev_name && !next_name)
-            return 1;
-    }
-    return 0;
-}
-
-/*
- * Removing a repeated memory operation is safe only when reevaluating the
- * operand cannot change the effective address.  In particular, indirect
- * addressing may auto-index and indexed addressing may depend on an AC that
- * the first instruction changes.  Literal operands also have assembler-side
- * allocation semantics.  Keep this peephole deliberately to plain direct
- * addresses and expressions.
- */
-static int opt_mem_ea_is_direct(const char *s)
-{
-    const char *p;
-
-    if (opt_operand_uses_dot(s))
-        return 0;
-    for (p = s; *p != 0; p++) {
-        if (*p == '@' || *p == '(' || *p == ')' ||
-            *p == '[' || *p == ']')
-            return 0;
-    }
-    return 1;
-}
-
-static int opt_copy_mem_ea(struct das_parsed_line *parsed,
-                           unsigned int *kind, unsigned int *ac,
-                           char *buf, size_t cap)
-{
-    const char *q;
-    const char *end;
-    size_t n;
-
-    if (parsed->token != DAS_TOK_OTHER)
-        return 0;
-    {
-        das_word_t m;
-
-        m = parsed->mnemonic;
-        if (m == DAS_OP4('M','O','V','E'))
-            *kind = 1U;
-        else if (m == DAS_OP5('M','O','V','E','M'))
-            *kind = 2U;
-        else
-            return 0;
-    }
-    if (!parsed->has_operand_ac)
-        return 0;
-    *ac = parsed->operand_ac;
-    q = parsed->operand;
-    if (*q == 0 || !opt_mem_ea_is_direct(q))
-        return 0;
-    end = q + strlen(q);
-    while (end != q && isspace((unsigned char)end[-1]))
-        end--;
-    n = (size_t)(end - q);
-    if (n == 0U || n >= cap)
-        return 0;
-    memcpy(buf, q, n);
-    buf[n] = 0;
-    return 1;
-}
-
-static int opt_redundant_mem_pair(struct asmctx *c,
-                                  struct das_parsed_line *parsed)
-{
-    const char *q;
-    const char *end;
-
-    if (!das_optimize || parsed->label != 0 ||
-        (c->opt_prev_mem != 1U && c->opt_prev_mem != 2U) ||
-        parsed->token != DAS_TOK_OTHER)
-        return 0;
-    /*
-     * Identical accesses are redundant.  There is one deliberately
-     * asymmetric cross-kind case: existing store forwarding turns
-     *
-     *     MOVEM A,EA
-     *     MOVE  A,EA
-     *
-     * into MOVEM A,EA / MOVE A,A.  The second word is then a non-faulting
-     * architectural no-op, so remove it in both passes.  Different-AC
-     * store/reloads are not removable because they must still copy A.
-     */
-    if (c->opt_prev_mem == 1U) {
-        if (parsed->mnemonic != DAS_OP4('M','O','V','E'))
-            return 0;
-    } else if (parsed->mnemonic != DAS_OP5('M','O','V','E','M') &&
-               parsed->mnemonic != DAS_OP4('M','O','V','E')) {
-        return 0;
-    }
-    if (!parsed->has_operand_ac || parsed->operand_ac != c->opt_prev_mem_ac)
-        return 0;
-    q = parsed->operand;
-    if (*q == 0 || !opt_mem_ea_is_direct(q))
-        return 0;
-    end = q + strlen(q);
-    while (end != q && isspace((unsigned char)end[-1]))
-        end--;
-    *(char *)end = 0;
-    return strcmp(q, c->opt_prev_mem_ea) == 0;
-}
-
-#define DAS_OPT_MEM_JRST_TARGET 3U
-#define DAS_OPT_MEM_JUMP_TARGET 4U
-#define DAS_OPT_MEM_JUMP_JRST 5U
-#define DAS_OPT_BRANCH_TARGET2 (DAS_MAX_NAME + 1U)
-
-static int opt_direct_jump_symbol(struct das_parsed_line *parsed,
-                                  char *buf, size_t cap,
-                                  unsigned int *opcode, unsigned int *ac)
-{
-    const char *q;
-    const char *p;
-    size_t n;
-    int op;
-
-    if (parsed->label != 0 || parsed->token != DAS_TOK_OTHER ||
-        !parsed->has_operand_ac || parsed->operand == 0)
-        return 0;
-    op = lookup_op_mn(parsed->mnemonic, 0);
-    if (op < 0321 || op > 0327 || op == 0324)
-        return 0;
-    q = skipws(parsed->operand);
-    if (!isname0((unsigned char)*q))
-        return 0;
-    p = q + 1;
-    while (isname((unsigned char)*p))
-        p++;
-    if (*skipws((char *)p) != 0)
-        return 0;
-    n = (size_t)(p - q);
-    if (n == 0U || n >= cap)
-        return 0;
-    memcpy(buf, q, n);
-    buf[n] = 0;
-    *opcode = (unsigned int)op;
-    *ac = parsed->operand_ac;
-    return 1;
-}
-
-static int opt_direct_jrst_symbol(struct das_parsed_line *parsed,
-                                  char *buf, size_t cap)
-{
-    const char *q;
-    const char *p;
-    size_t n;
-
-    if (parsed->label != 0 || parsed->token != DAS_TOK_OTHER ||
-        parsed->mnemonic != DAS_OP4('J','R','S','T'))
-        return 0;
-    q = skipws(parsed->rest);
-    if (!isname0((unsigned char)*q))
-        return 0;
-    p = q + 1;
-    while (isname((unsigned char)*p))
-        p++;
-    if (*skipws((char *)p) != 0)
-        return 0;
-    n = (size_t)(p - q);
-    if (n == 0U || n >= cap)
-        return 0;
-    memcpy(buf, q, n);
-    buf[n] = 0;
-    return 1;
-}
-
-static int opt_label_is(struct das_parsed_line *parsed, const char *target)
-{
-    char name[DAS_MAX_NAME + 1];
-    size_t n;
-
-    if (parsed->label == 0)
-        return 0;
-    n = parsed->label_len;
-    if (n == 0U || n > DAS_MAX_NAME)
-        return 0;
-    memcpy(name, parsed->label, n);
-    name[n] = 0;
-    return streqi(name, target);
-}
-
-static int opt_jrst_next_label(struct asmctx *c,
-                               struct das_parsed_line *parsed)
-{
-    return das_optimize && c->opt_prev_mem == DAS_OPT_MEM_JRST_TARGET &&
-        opt_label_is(parsed, c->opt_prev_mem_ea);
-}
-
-static int opt_jump_jrst_next_label(struct asmctx *c,
-                                    struct das_parsed_line *parsed)
-{
-    return das_optimize && c->opt_prev_mem == DAS_OPT_MEM_JUMP_JRST &&
-        opt_label_is(parsed, c->opt_prev_mem_ea);
-}
-
-static int opt_jump_jrst_transition(struct asmctx *c,
-                                    struct das_parsed_line *parsed)
-{
-    char *target2;
-    size_t cap;
-
-    if (!das_optimize || c->opt_prev_mem != DAS_OPT_MEM_JUMP_TARGET)
-        return 0;
-    target2 = c->opt_prev_mem_ea + DAS_OPT_BRANCH_TARGET2;
-    cap = sizeof(c->opt_prev_mem_ea) - DAS_OPT_BRANCH_TARGET2;
-    if (!opt_direct_jrst_symbol(parsed, target2, cap))
-        return 0;
-    opt_reset(c);
-    c->opt_prev_mem = DAS_OPT_MEM_JUMP_JRST;
-    return 1;
-}
-
-static int opt_instruction_overwrites_ac(struct das_parsed_line *parsed,
-                                         unsigned int target)
-{
-    unsigned int dst;
-    unsigned int src;
-    unsigned int value;
-
-    if (parsed->label != 0 || parsed->token != DAS_TOK_OTHER)
-        return 0;
-    if (opt_direct_movei(parsed, &dst, &value))
-        return dst == target;
-    if (opt_direct_move(parsed, &dst, &src))
-        return dst == target && src != dst;
-    return 0;
-}
-
-#if !defined(DAS_NATIVE_PHASE2_ONLY)
-static int opt_indexed_xct_symbol(struct das_parsed_line *parsed,
-                                  char *name, size_t namesz)
-{
-    const char *q;
-    const char *p;
-    const char *scan;
-    size_t n;
-
-    if (parsed->token != DAS_TOK_OTHER ||
-        parsed->mnemonic != DAS_OP3('X','C','T'))
-        return 0;
-    q = skipws(parsed->rest);
-    if (*q == '@')
-        q = skipws((char *)q + 1);
-    if (!isname0((unsigned char)*q))
-        return 0;
-    p = q + 1;
-    while (isname((unsigned char)*p))
-        p++;
-    /* An index register makes individual words reachable.  Be conservative
-     * about the expression between the leading symbol and the index. */
-    scan = p;
-    while (*scan != 0 && *scan != '(')
-        scan++;
-    if (*scan != '(')
-        return 0;
-    n = (size_t)(p - q);
-    if (n == 0U || n >= namesz)
-        return 0;
-    memcpy(name, q, n);
-    name[n] = 0;
-    return 1;
-}
-#endif
-
-static int opt_label_is_indexed_xct_target(struct asmctx *c,
-                                           struct das_parsed_line *parsed)
-{
-    char name[DAS_MAX_NAME + 1];
-    size_t n;
-
-    if (parsed->label == 0)
-        return 0;
-    n = parsed->label_len;
-    if (n > DAS_MAX_NAME)
-        return 0;
-    memcpy(name, parsed->label, n);
-    name[n] = 0;
-    return find_indexed_xct_marker(c, name);
-}
-
-static int opt_instruction_may_skip(struct das_parsed_line *parsed)
-{
-#if defined(DAS_NATIVE_PHASE1_ONLY)
-    int index;
-#else
-    int op;
-#endif
-
-    if (!das_optimize || parsed->token != DAS_TOK_OTHER)
-        return 0;
-    if (parsed->mnemonic == DAS_OP3('X','C','T'))
-        return 1;
-#if defined(DAS_NATIVE_PHASE1_ONLY)
-    index = lookup_op_index(parsed->mnemonic);
-    return op_index_may_skip(index);
-#else
-    op = lookup_op_mn(parsed->mnemonic, 0);
-    if (op < 0) {
-        /* BLKI/BLKO and CONSZ/CONSO may skip; keep the other I/O
-         * operations conservative as well. */
-        return lookup_io(parsed->key) >= 0;
-    }
-    if ((op >= 0301 && op <= 0307) ||
-        (op >= 0311 && op <= 0317) ||
-        (op >= 0331 && op <= 0337) ||
-        (op >= 0351 && op <= 0357) ||
-        (op >= 0371 && op <= 0377))
-        return 1;
-    if (op >= 0600 && op <= 0677 && (op & 07) != 0)
-        return 1;
-    return 0;
-#endif
-}
-
-static void opt_begin_line(struct asmctx *c,
-                           struct das_parsed_line *parsed)
-{
-    unsigned int guarded;
-
-    guarded = c->opt_skip_next;
-    if (parsed->label != 0) {
-        /* A new label terminates the preceding indexed-XCT table.  A label
-         * recorded as an indexed target starts a new table region. */
-        guarded &= ~DAS_OPT_GUARD_XCT_TABLE;
-        if (opt_label_is_indexed_xct_target(c, parsed))
-            guarded |= DAS_OPT_GUARD_XCT_TABLE;
-    }
-
-    /*
-     * PDP-10 skip instructions skip the next emitted instruction word, not
-     * the next source line.  Labels and assembler directives must therefore
-     * not consume a pending skip barrier.  An indexed-XCT table is also an
-     * address-stable region: every instruction word through the next label
-     * can be entered directly and may not participate in cross-word folds.
-     */
-    /* A data directive may deliberately encode an executable skip or
-     * XCT.  Its final bits may depend on symbols resolved in pass 2;
-     * both passes must use the same conservative barrier.  Do not
-     * consume any pending skip on a zero-width directive. */
-    if (das_optimize && parsed->stmt != 0) {
-        switch (parsed->token) {
-        case DAS_TOK_WORD:
-        case DAS_TOK_EXP:
-        case DAS_TOK_LONG:
-        case DAS_TOK_BYTE:
-        case DAS_TOK_ASCII:
-        case DAS_TOK_ASCIZ:
-        case DAS_TOK_SIXBIT:
-        case DAS_TOK_POINT:
-        case DAS_TOK_GIW:
-        case DAS_TOK_OWGBP:
-            opt_reset(c);
-            guarded |= DAS_OPT_GUARD_NEXT;
-            break;
-        case DAS_TOK_OTHER:
-            if (looks_octal_token(parsed->key) ||
-                looks_symbolic_data_expr(parsed)) {
-                opt_reset(c);
-                c->opt_current_may_be_skipped = guarded;
-                c->opt_skip_next = guarded | DAS_OPT_GUARD_NEXT;
-                return;
-            }
-            break;
-        default:
-            break;
-        }
-    }
-    if (parsed->stmt == 0 || parsed->token != DAS_TOK_OTHER) {
-        c->opt_current_may_be_skipped = 0U;
-        c->opt_skip_next = guarded;
-        if (parsed->stmt == 0 && parsed->label != 0)
-            c->opt_skip_next |= DAS_OPT_GUARD_NEXT;
-        return;
-    }
-    if (guarded)
-        opt_reset(c);
-    c->opt_current_may_be_skipped = guarded;
-    c->opt_skip_next = guarded & DAS_OPT_GUARD_XCT_TABLE;
-    if (opt_instruction_may_skip(parsed))
-        c->opt_skip_next |= DAS_OPT_GUARD_NEXT;
-}
-
-static void opt_record_prev(struct asmctx *c,
-                            struct das_parsed_line *parsed)
-{
-    unsigned int ac;
-    unsigned int value;
-    unsigned int make_pending;
-    unsigned int pending_temp;
-    unsigned int pending_kind;
-    das_word_t reg_mn;
-    unsigned int reg_dst;
-    unsigned int reg_src;
-
-    if (c->opt_current_may_be_skipped)
-        return;
-    /*
-     * A label is an execution-entry barrier, including for XCT.  A later
-     * peephole must not rewrite the instruction at that label by absorbing
-     * following instructions, because XCT executes only the labeled word.
-     * Do not seed cross-instruction optimizer state from labeled words.
-     */
-    if (parsed->label != 0) {
-        opt_reset(c);
-        return;
-    }
-
-    make_pending = 0U;
-    pending_temp = 0U;
-    pending_kind = 0U;
-    if (das_optimize && c->opt_prev_forward_move &&
-        opt_direct_move(parsed, &reg_dst, &reg_src) &&
-        reg_src == c->opt_prev_forward_move_ac && reg_dst != reg_src) {
-        make_pending = 1U;
-        pending_temp = reg_src;
-        c->opt_pending_push_ac = reg_dst;
-        pending_kind = c->opt_prev_forward_move == 2U ? 4U : 2U;
-    } else if (das_optimize && c->opt_prev_movei_any &&
-        opt_direct_move(parsed, &reg_dst, &reg_src) &&
-        reg_src == c->opt_prev_movei_any_ac && reg_dst != reg_src) {
-        make_pending = 1U;
-        pending_temp = reg_src;
-        c->opt_pending_push_ac = reg_dst;
-        pending_kind = 3U;
-    }
-    c->opt_prev_move = 0U;
-    c->opt_prev_zero = 0U;
-    c->opt_prev_immediate = 0U;
-    c->opt_prev_movei_any = 0U;
-    c->opt_prev_deadwrite = 0U;
-    c->opt_prev_forward_move = 0U;
-    c->opt_pending_push = make_pending;
-    if (make_pending) {
-        c->opt_pending_push_temp = pending_temp;
-        c->opt_pending_push_kind = pending_kind;
-    }
-    c->opt_prev_mem = 0U;
-    c->opt_prev_lshr = 0U;
-    if (!das_optimize || parsed->token != DAS_TOK_OTHER)
-        return;
-    if (parsed->label == 0) {
-        unsigned int src;
-
-        if (opt_direct_movei(parsed, &ac, &value)) {
-            c->opt_prev_deadwrite = 1U;
-            c->opt_prev_deadwrite_ac = ac;
-        } else if (opt_direct_move(parsed, &ac, &src)) {
-            c->opt_prev_deadwrite = 1U;
-            c->opt_prev_deadwrite_ac = ac;
-        }
-    }
-    {
-        unsigned int kind;
-
-        if (opt_copy_mem_ea(parsed, &kind, &ac, c->opt_prev_mem_ea,
-                            sizeof(c->opt_prev_mem_ea))) {
-            if (!(kind == 1U && opt_move_literal_immediate(parsed, &ac, &value))) {
-                c->opt_prev_mem = kind;
-                c->opt_prev_mem_ac = ac;
-            }
-        }
-    }
-    {
-        unsigned int branch_op;
-        unsigned int branch_ac;
-
-        if (opt_direct_jump_symbol(parsed, c->opt_prev_mem_ea,
-                DAS_OPT_BRANCH_TARGET2, &branch_op, &branch_ac)) {
-            c->opt_prev_mem = DAS_OPT_MEM_JUMP_TARGET;
-            c->opt_prev_mem_ac = (branch_op << 4) | (branch_ac & 017U);
-        }
-    }
-    if (c->opt_prev_mem == 0U &&
-        opt_direct_jrst_symbol(parsed, c->opt_prev_mem_ea,
-            sizeof(c->opt_prev_mem_ea)))
-        c->opt_prev_mem = DAS_OPT_MEM_JRST_TARGET;
-    if (parsed->label == 0 && parsed->mnemonic == DAS_OP4('M','O','V','E') &&
-        parsed->has_operand_ac && parsed->operand != 0 &&
-        *parsed->operand != 0 && !parsed->operand_is_reg) {
-        c->opt_prev_forward_move = 1U;
-        c->opt_prev_forward_move_ac = parsed->operand_ac;
-    } else if (parsed->label == 0 &&
-        opt_reg_pair(parsed, &reg_mn, &reg_dst, &reg_src) &&
-        reg_mn == DAS_OP4('S','E','T','M') && reg_dst != reg_src) {
-        /*
-         * SETM AC,SRC is a register copy when SRC is a direct accumulator.
-         * Mark it separately so MOVE DST,AC can retarget this instruction if
-         * AC is immediately proven dead.  Reusing the existing forwarding
-         * state costs no additional native optimizer words.
-         */
-        c->opt_prev_forward_move = 2U;
-        c->opt_prev_forward_move_ac = reg_dst;
-    }
-    if (parsed->mnemonic == DAS_OP4('M','O','V','E') &&
-        !opt_move_literal_immediate(parsed, &ac, &value)) {
-        if (!parsed->has_operand_ac)
-            return;
-        ac = parsed->operand_ac;
-        c->opt_prev_move = 1U;
-        c->opt_prev_move_ac = ac;
-        return;
-    }
-    if (parsed->mnemonic == DAS_OP5('M','O','V','E','M'))
-        return;
-    if (opt_direct_setz(parsed, &ac)) {
-        c->opt_prev_zero = 1U;
-        c->opt_prev_zero_ac = ac;
-        return;
-    }
-    if (opt_any_movei(parsed, &ac)) {
-        c->opt_prev_movei_any = 1U;
-        c->opt_prev_movei_any_ac = ac;
-    }
-    if (opt_direct_movei(parsed, &ac, &value)) {
-        c->opt_prev_immediate = 1U;
-        c->opt_prev_immediate_ac = ac;
-        c->opt_prev_immediate_value = value;
-        if (value == 0U) {
-            c->opt_prev_zero = 1U;
-            c->opt_prev_zero_ac = ac;
-        }
-    }
-    {
-        das_word_t mn;
-        das_word_t shift;
-        int negative;
-
-        if (parsed->label == 0 &&
-            opt_ac_signed_integer(parsed, &mn, &ac, &negative, &shift) &&
-            mn == DAS_OP3('L','S','H') && negative && shift <= DAS_W(077)) {
-            c->opt_prev_lshr = 1U;
-            c->opt_prev_lshr_ac = ac;
-            c->opt_prev_lshr_count = (unsigned int)shift;
-        }
-    }
-}
-
-static int opt_lshr_andi_redundant(struct asmctx *c,
-                                    struct das_parsed_line *parsed)
-{
-    das_word_t mn;
-    das_word_t mask;
-    das_word_t needed;
-    unsigned int ac;
-    unsigned int bits;
-
-    if (!das_optimize || parsed->label != 0 || !c->opt_prev_lshr ||
-        !opt_ac_integer(parsed, &mn, &ac, &mask) ||
-        mn != DAS_OP4('A','N','D','I') || ac != c->opt_prev_lshr_ac ||
-        mask > DAS_HALF_MASK || c->opt_prev_lshr_count < 18U)
-        return 0;
-    if (c->opt_prev_lshr_count >= 36U)
-        needed = DAS_W(0);
-    else {
-        bits = 36U - c->opt_prev_lshr_count;
-        needed = (DAS_W(1) << bits) - DAS_W(1);
-    }
-    return (mask & needed) == needed;
-}
-
-static int opt_immediate_fold(struct asmctx *c,
-                              struct das_parsed_line *parsed,
-                              unsigned int *ac, unsigned int *value)
-{
-    das_word_t v;
-    das_word_t m;
-    unsigned int rhs;
-    unsigned int lhs;
-
-    if (!das_optimize || parsed->label != 0 ||
-        !c->opt_prev_immediate || parsed->token != DAS_TOK_OTHER)
-        return 0;
-    if (!opt_ac_integer(parsed, &m, ac, &v) ||
-        *ac != c->opt_prev_immediate_ac || v > DAS_HALF_MASK)
-        return 0;
-    /* SUBI sets carry flags even when the positive result is known. */
-    if (m != DAS_OP4('A','D','D','I') && m != DAS_OP4('A','N','D','I') &&
-        m != DAS_OP4('I','O','R','I') && m != DAS_OP5('I','M','U','L','I'))
-        return 0;
-    lhs = c->opt_prev_immediate_value;
-    rhs = (unsigned int)v;
-    if (m == DAS_OP4('A','D','D','I')) {
-        if (lhs > DAS_HALF_MASK - rhs)
-            return 0;
-        *value = lhs + rhs;
-    } else if (m == DAS_OP4('A','N','D','I')) {
-        *value = lhs & rhs;
-    } else if (m == DAS_OP4('I','O','R','I')) {
-        *value = lhs | rhs;
-    } else {
-        if (rhs != 0U && lhs > DAS_HALF_MASK / rhs)
-            return 0;
-        *value = lhs * rhs;
-    }
-    return 1;
-}
-
-static int opt_movei_right_shift_fold(struct asmctx *c,
-                                      struct das_parsed_line *parsed,
-                                      unsigned int *ac,
-                                      unsigned int *value)
-{
-    das_word_t shift;
-    das_word_t m;
-    int negative;
-
-    if (!das_optimize || parsed->label != 0 || !c->opt_prev_immediate ||
-        !opt_ac_signed_integer(parsed, &m, ac, &negative, &shift) ||
-        *ac != c->opt_prev_immediate_ac || !negative ||
-        (m != DAS_OP3('A','S','H') && m != DAS_OP3('L','S','H')) ||
-        shift > DAS_W(077))
-        return 0;
-    if (shift >= DAS_W(18))
-        *value = 0U;
-    else
-        *value = c->opt_prev_immediate_value >> (unsigned int)shift;
-    return 1;
-}
-
-
-static int opt_movei_test_nonskip(struct asmctx *c,
-                                  struct das_parsed_line *parsed)
-{
-    das_word_t mask;
-    das_word_t m;
-    unsigned int ac;
-    unsigned int test;
-
-    if (!das_optimize || parsed->label != 0 || !c->opt_prev_immediate ||
-        parsed->token != DAS_TOK_OTHER)
-        return 0;
-    if (!opt_ac_integer(parsed, &m, &ac, &mask) ||
-        ac != c->opt_prev_immediate_ac || mask > DAS_HALF_MASK)
-        return 0;
-    if (m != DAS_OP4('T','R','N','E') && m != DAS_OP4('T','R','N','N') &&
-        m != DAS_OP4('T','L','N','E') && m != DAS_OP4('T','L','N','N'))
-        return 0;
-    if (m == DAS_OP4('T','R','N','E') || m == DAS_OP4('T','R','N','N'))
-        test = c->opt_prev_immediate_value & (unsigned int)mask;
-    else
-        test = 0U;
-    if (m == DAS_OP4('T','R','N','E') || m == DAS_OP4('T','L','N','E'))
-        return test != 0U;
-    return test == 0U;
-}
-
-static int opt_movei_movn_fold(struct asmctx *c,
-                                struct das_parsed_line *parsed,
-                                unsigned int *ac)
-{
-    das_word_t mn;
-    unsigned int src;
-
-    if (!das_optimize || parsed->label != 0 || !c->opt_prev_immediate ||
-        !opt_reg_pair(parsed, &mn, ac, &src) || mn != DAS_OP4('M','O','V','N'))
-        return 0;
-    return *ac == c->opt_prev_immediate_ac && src == *ac;
-}
-
-
-struct opt_mn_code {
-    das_word_t name;
-    unsigned int code;
-};
-
-static int opt_lookup_code(const char *key, const struct opt_mn_code *table,
-                           unsigned int count, unsigned int *code)
-{
-    das_word_t name;
-    unsigned int i;
-
-    name = sixbit_mn(key);
-    for (i = 0U; i < count; i++) {
-        if (table[i].name != name)
-            continue;
-        *code = table[i].code;
-        return 1;
-    }
-    return 0;
-}
-
-static int opt_movei_unary_immediate_fold(struct asmctx *c,
-                                           struct das_parsed_line *parsed,
-                                           unsigned int *ac,
-                                           unsigned int *opcode)
-{
-    static const struct opt_mn_code table[] = {
-        {DAS_OP4('M','O','V','S'),  0205U},
-        {DAS_OP5('S','E','T','C','M'), 0461U},
-        {DAS_OP4('H','R','L','Z'),  0515U},
-        {DAS_OP4('H','R','R','E'),  0571U}
-    };
-    das_word_t mn;
-    unsigned int src;
-
-    if (!das_optimize || parsed->label != 0 || !c->opt_prev_immediate ||
-        !opt_reg_pair(parsed, &mn, ac, &src) ||
-        !opt_lookup_code(parsed->key, table,
-            (unsigned int)(sizeof(table) / sizeof(table[0])), opcode))
-        return 0;
-    return *ac == c->opt_prev_immediate_ac && src == *ac;
-}
-
-static void opt_set_prev_immediate(struct asmctx *c, unsigned int ac,
-                                   unsigned int value)
-{
-    opt_reset(c);
-    c->opt_window_len = 1U;
-    c->opt_value[ac] = (unsigned int)DAS_HALF_MASK + 1U + value;
-    c->opt_prev_immediate = 1U;
-    c->opt_prev_immediate_ac = ac;
-    c->opt_prev_immediate_value = value;
-    c->opt_prev_movei_any = 1U;
-    c->opt_prev_movei_any_ac = ac;
-    if (value == 0U) {
-        c->opt_prev_zero = 1U;
-        c->opt_prev_zero_ac = ac;
-    }
-}
-
-static int opt_zero_move_pair(struct asmctx *c,
-                              struct das_parsed_line *parsed,
-                              unsigned int *dst_ac)
-{
-    unsigned int src_ac;
-
-    if (!das_optimize || parsed->label != 0 || !c->opt_prev_zero ||
-        !opt_direct_move(parsed, dst_ac, &src_ac))
-        return 0;
-    return src_ac == c->opt_prev_zero_ac && *dst_ac != src_ac;
-}
-
-static int opt_zero_pair(struct asmctx *c,
-                         struct das_parsed_line *parsed,
-                         unsigned int *second_ac)
-{
-    unsigned int value;
-
-    if (!das_optimize || parsed->label != 0 || !c->opt_prev_zero)
-        return 0;
-    if (!opt_direct_setz(parsed, second_ac)) {
-        if (!opt_direct_movei(parsed, second_ac, &value) || value != 0U)
-            return 0;
-    }
-    return *second_ac != c->opt_prev_zero_ac;
-}
-
-static int opt_move_unary_fold(struct asmctx *c,
-                               struct das_parsed_line *parsed,
-                               unsigned int *opcode)
-{
-    static const struct opt_mn_code table[] = {
-        {DAS_OP4('M','O','V','S'),  0204U},
-        {DAS_OP5('S','E','T','C','M'), 0460U},
-        {DAS_OP4('H','L','L','Z'),  0510U},
-        {DAS_OP4('H','R','R','Z'),  0550U},
-        {DAS_OP4('H','L','R','Z'),  0554U},
-        {DAS_OP4('H','R','R','E'),  0570U}
-    };
-    das_word_t mn;
-    unsigned int ac;
-    unsigned int src;
-
-    if (!das_optimize || parsed->label != 0 || !c->opt_prev_move ||
-        !opt_reg_pair(parsed, &mn, &ac, &src) ||
-        !opt_lookup_code(parsed->key, table,
-            (unsigned int)(sizeof(table) / sizeof(table[0])), opcode))
-        return 0;
-    return ac == c->opt_prev_move_ac && src == ac;
-}
-
-static int opt_move_skip_fold(struct asmctx *c,
-                              struct das_parsed_line *parsed,
-                              unsigned int *opcode)
-{
-    static const struct opt_mn_code table[] = {
-        {DAS_OP4('S','K','I','P'),  0330U},
-        {DAS_OP5('S','K','I','P','L'), 0331U},
-        {DAS_OP5('S','K','I','P','E'), 0332U},
-        {DAS_OP6('S','K','I','P','L','E'), 0333U},
-        {DAS_OP5('S','K','I','P','A'), 0334U},
-        {DAS_OP6('S','K','I','P','G','E'), 0335U},
-        {DAS_OP5('S','K','I','P','N'), 0336U},
-        {DAS_OP5('S','K','I','P','G'), 0337U}
-    };
-    das_word_t mn;
-    unsigned int ac;
-    unsigned int src;
-
-    if (!das_optimize || parsed->label != 0 || !c->opt_prev_move ||
-        !opt_reg_pair(parsed, &mn, &ac, &src) ||
-        !opt_lookup_code(parsed->key, table,
-            (unsigned int)(sizeof(table) / sizeof(table[0])), opcode))
-        return 0;
-    /* SKIP with AC 0 suppresses the accumulator write; MOVE 0,EA does not. */
-    return ac != 0U && ac == c->opt_prev_move_ac && src == ac;
-}
-
-static int opt_zero_store(struct asmctx *c,
-                          struct das_parsed_line *parsed)
-{
-    const char *q;
-
-    if (!das_optimize || parsed->label != 0 || !c->opt_prev_zero ||
-        parsed->token != DAS_TOK_OTHER || parsed->mnemonic != DAS_OP5('M','O','V','E','M'))
-        return 0;
-    if (!parsed->has_operand_ac || parsed->operand_ac != c->opt_prev_zero_ac)
-        return 0;
-    q = parsed->operand;
-    /*
-     * SETZB performs its store before updating AC.  MOVEI/MOVEM updates AC
-     * before the store, so a faulting memory destination observes different
-     * register state.  Restrict the fold to accumulator destinations, whose
-     * register-file write cannot fault.
-     */
-    return *q != 0 && parsed->operand_is_reg;
-}
-
-static int opt_movei_hrrz_redundant(struct asmctx *c,
-                                    struct das_parsed_line *parsed)
-{
-    das_word_t mn;
-    unsigned int ac;
-    unsigned int src;
-
-    if (!das_optimize || parsed->label != 0 || !c->opt_prev_movei_any ||
-        !opt_reg_pair(parsed, &mn, &ac, &src) || mn != DAS_OP4('H','R','R','Z'))
-        return 0;
-    return ac == c->opt_prev_movei_any_ac && src == ac;
-}
-
-/*
- * A side-effect-free register initialization may be discarded when the next
- * unlabeled instruction completely overwrites the same accumulator without
- * reading its incoming value and without a possible synchronous fault.  A
- * faulting overwrite must retain the earlier assignment because trap-visible
- * accumulator state is architectural state.
- */
-static int opt_overwrite_prev(struct asmctx *c,
-                              struct das_parsed_line *parsed,
-                              unsigned int *dst)
-{
-    if (!das_optimize || !c->opt_prev_deadwrite ||
-        !opt_instruction_overwrites_ac(parsed, c->opt_prev_deadwrite_ac))
-        return 0;
-    *dst = c->opt_prev_deadwrite_ac;
-    return 1;
-}
-
-static int opt_finish_pending_push(struct asmctx *c,
-                                   struct das_parsed_line *parsed)
-{
-    return das_optimize && c->opt_pending_push &&
-        opt_instruction_overwrites_ac(parsed, c->opt_pending_push_temp);
-}
-
-/*
- * Track symbolic register-value identities across at most six adjacent direct
- * accumulator copies.  If both registers already carry the same incoming
- * value, another MOVE cannot change machine state and may be dropped.
- */
-static int opt_drop_line(struct asmctx *c, struct das_parsed_line *parsed)
-{
-    unsigned int dst;
-    unsigned int src;
-    unsigned int value;
-
-    if (!das_optimize)
-        return 0;
-    if (parsed->label != 0) {
-        opt_reset(c);
-        return 0;
-    }
-    if (parsed->stmt == 0)
-        return 0;
-    /*
-     * opt_begin_line() resets incoming optimizer state when this instruction
-     * may be skipped, but the instruction itself must not seed the bounded
-     * value-identity window: on the path where the preceding skip fires, its
-     * assignment never happens.  Keep opt_skip_next intact so a guarded skip
-     * instruction still protects its own successor.
-     */
-    if (c->opt_current_may_be_skipped)
-        return 0;
-    if (c->opt_window_len >= 6U)
-        opt_reset(c);
-    if (opt_direct_move(parsed, &dst, &src)) {
-        value = c->opt_value[src];
-    } else if (opt_direct_movei(parsed, &dst, &src)) {
-        value = (unsigned int)DAS_HALF_MASK + 1U + src;
-    } else {
-        unsigned int keep_store;
-        unsigned int keep_store_ac;
-        das_word_t keep_store_ea;
-        int keep_store_reloc;
-
-        keep_store = c->opt_prev_store && parsed->token == DAS_TOK_OTHER &&
-            parsed->mnemonic == DAS_OP4('M','O','V','E');
-        keep_store_ac = c->opt_prev_store_ac;
-        keep_store_ea = c->opt_prev_store_ea;
-        keep_store_reloc = c->opt_prev_store_reloc;
-        opt_reset(c);
-        if (keep_store) {
-            c->opt_prev_store = 1U;
-            c->opt_prev_store_ac = keep_store_ac;
-            c->opt_prev_store_ea = keep_store_ea;
-            c->opt_prev_store_reloc = keep_store_reloc;
-        }
-        return 0;
-    }
-    if (c->opt_value[dst] == value)
-        return 1;
-    c->opt_value[dst] = value;
-    c->opt_window_len++;
-    return 0;
-}
-#else
-#define opt_reset(c) ((void)(c))
-#endif
 
 #if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 5
 static int assignment_args(char *rest, char *name, size_t namesz,
@@ -8850,7 +7595,7 @@ static int pass1_line(struct asmctx *c, char *line, int *sec)
     c->eval_section = *sec;
     if (parse_line_head(c, line, &parsed) == 0)
         return 0;
-    /* Reject before optimizer decisions or symbol insertion. Never alias
+    /* Reject before symbol insertion. Never alias
      * distinct labels by truncating their spelling. */
     if (parsed.label_len > DAS_MAX_NAME) {
         fprintf(stderr, DAS_DIAG("das: long symbol\n",
@@ -8858,39 +7603,6 @@ static int pass1_line(struct asmctx *c, char *line, int *sec)
             (int)parsed.label_len, parsed.label);
         return 1;
     }
-#if DAS_ENABLE_OPTIMIZER
-    if (das_optimize && parsed.stmt != 0
-            && opt_operand_uses_dot(parsed.rest))
-        c->opt_relative_seen = 1U;
-    if (opt_indexed_xct_symbol(&parsed, name, sizeof(name)))
-        mark_indexed_xct_target(c, "");
-    if (opt_jump_jrst_next_label(c, &parsed)) {
-        if (c->loc[*sec] == 0U)
-            return 1;
-        c->loc[*sec]--;
-        opt_reset(c);
-    } else if (das_optimize &&
-               c->opt_prev_mem == DAS_OPT_MEM_JUMP_JRST) {
-        opt_reset(c);
-    }
-    if (opt_jrst_next_label(c, &parsed)) {
-        if (c->loc[*sec] == 0U)
-            return 1;
-        c->loc[*sec]--;
-        opt_reset(c);
-    } else if (das_optimize &&
-               c->opt_prev_mem == DAS_OPT_MEM_JRST_TARGET) {
-        /* Keep JRST-to-next-label folding strictly adjacent to a parsed line.
-         * Pass 2 can then defer the JRST for one line without a source queue. */
-        opt_reset(c);
-    }
-    opt_begin_line(c, &parsed);
-    if (!c->opt_current_may_be_skipped &&
-        opt_jump_jrst_transition(c, &parsed)) {
-        c->loc[*sec]++;
-        return 0;
-    }
-#endif
     if (parsed.label != 0) {
         n = parsed.label_len;
         memcpy(name, parsed.label, n);
@@ -8906,118 +7618,6 @@ static int pass1_line(struct asmctx *c, char *line, int *sec)
         mark_symbol_visible(c, name);
         add_sym(c, name, *sec, c->loc[*sec]);
     }
-#if DAS_ENABLE_OPTIMIZER
-    if (opt_finish_pending_push(c, &parsed)) {
-        opt_reset(c);
-        opt_record_prev(c, &parsed);
-        return 0;
-    }
-    {
-        unsigned int overwrite_ac;
-
-        if (opt_overwrite_prev(c, &parsed, &overwrite_ac)) {
-            c->opt_prev_store = 0U;
-            opt_record_prev(c, &parsed);
-            return 0;
-        }
-    }
-    if (opt_redundant_mem_pair(c, &parsed))
-        return 0;
-    {
-        unsigned int opcode;
-
-        if (opt_move_unary_fold(c, &parsed, &opcode)) {
-            opt_reset(c);
-            return 0;
-        }
-    }
-    {
-        unsigned int opcode;
-
-        if (opt_move_skip_fold(c, &parsed, &opcode)) {
-            opt_reset(c);
-            return 0;
-        }
-    }
-    if (opt_lshr_andi_redundant(c, &parsed)) {
-        opt_reset(c);
-        return 0;
-    }
-    if (opt_movei_hrrz_redundant(c, &parsed)) {
-        opt_reset(c);
-        return 0;
-    }
-    if (opt_zero_store(c, &parsed)) {
-        opt_reset(c);
-        return 0;
-    }
-    {
-        unsigned int zero_ac;
-
-        if (opt_zero_move_pair(c, &parsed, &zero_ac)) {
-            opt_reset(c);
-            return 0;
-        }
-    }
-    {
-        unsigned int zero_ac;
-
-        if (opt_zero_pair(c, &parsed, &zero_ac)) {
-            opt_reset(c);
-            return 0;
-        }
-    }
-    {
-        unsigned int opt_ac;
-        unsigned int opt_value;
-
-        if (opt_immediate_fold(c, &parsed, &opt_ac, &opt_value)) {
-            opt_set_prev_immediate(c, opt_ac, opt_value);
-            return 0;
-        }
-    }
-    {
-        unsigned int opt_ac;
-        unsigned int opt_value;
-
-        if (opt_movei_right_shift_fold(c, &parsed, &opt_ac, &opt_value)) {
-            opt_set_prev_immediate(c, opt_ac, opt_value);
-            return 0;
-        }
-    }
-    if (opt_movei_test_nonskip(c, &parsed)) {
-        c->opt_skip_next &= ~DAS_OPT_GUARD_NEXT;
-        return 0;
-    }
-    {
-        unsigned int opt_ac;
-
-        if (opt_movei_movn_fold(c, &parsed, &opt_ac)) {
-            opt_reset(c);
-            return 0;
-        }
-    }
-    {
-        unsigned int opt_ac;
-        unsigned int opcode;
-
-        if (opt_movei_unary_immediate_fold(c, &parsed, &opt_ac, &opcode)) {
-            opt_reset(c);
-            return 0;
-        }
-    }
-    {
-        int fold;
-
-        fold = opt_halfword_fold(c, &parsed);
-        if (fold != DAS_OPT_FOLD_NONE) {
-            opt_reset(c);
-            return 0;
-        }
-    }
-    if (opt_drop_line(c, &parsed))
-        return 0;
-#endif
     if (parsed.stmt == 0)
         return 0;
     switch (parsed.token) {
@@ -9152,15 +7752,7 @@ static int pass1_line(struct asmctx *c, char *line, int *sec)
         break;
     }
     {
-#if DAS_ENABLE_OPTIMIZER
-        unsigned int opt_ac;
-        unsigned int opt_value;
-
-        if (!opt_move_literal_immediate(&parsed, &opt_ac, &opt_value))
-            scan_literals(c, &parsed);
-#else
         scan_literals(c, &parsed);
-#endif
     }
     nwords = parsed_word_count(c, &parsed,
         sec_base(c, *sec) + c->loc[*sec]);
@@ -9169,9 +7761,6 @@ static int pass1_line(struct asmctx *c, char *line, int *sec)
         return 1;
     }
     c->loc[*sec] += (unsigned int)nwords;
-#if DAS_ENABLE_OPTIMIZER
-    opt_record_prev(c, &parsed);
-#endif
     return 0;
 }
 #endif /* native stage */
@@ -9701,33 +8290,6 @@ static int output_object_relocate_word(struct das_output *out,
 }
 #endif /* native stage */
 
-#if DAS_ENABLE_OPTIMIZER
-#ifdef DAS_NATIVE
-/* Keep the native optimizer on the existing bitmap operations with no new
- * resident helper code or state.  DOBJ exists only in the host build. */
-#define output_reloc_present(out, off) \
-    das_bitmap_get((out)->relmap, (off))
-#define output_reloc_same(out, aoff, boff) \
-    (das_bitmap_get((out)->relmap, (aoff)) == \
-     das_bitmap_get((out)->relmap, (boff)))
-#else
-static int output_reloc_present(struct das_output *out, unsigned int off)
-{
-    if (out->object_mode)
-        return obj_reloc_present_output(out, off);
-    return das_bitmap_get(out->relmap, off);
-}
-
-static int output_reloc_same(struct das_output *out,
-                             unsigned int aoff, unsigned int boff)
-{
-    if (out->object_mode)
-        return obj_reloc_same_output(out, aoff, boff);
-    return das_bitmap_get(out->relmap, aoff) ==
-        das_bitmap_get(out->relmap, boff);
-}
-#endif
-#endif
 
 #if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 3 || DAS_NATIVE_STAGE == 4
 static int output_emit(struct das_output *out, unsigned int off,
@@ -9776,130 +8338,6 @@ static int output_emit(struct das_output *out, unsigned int off,
 }
 #endif /* native stage */
 
-#if DAS_ENABLE_OPTIMIZER
-static int output_read_word(struct das_output *out, unsigned int off,
-                            das_word_t *word)
-{
-#ifdef DAS_NATIVE
-    unsigned int pos;
-    unsigned int index;
-
-    pos = off + out->header_words;
-    if (out->buffer_count == 0U || pos < out->buffer_first ||
-        pos >= out->buffer_first + out->buffer_count)
-        return -1;
-    index = pos - out->buffer_first;
-    *word = out->buffer[index] & DAS_WORD_MASK;
-#else
-    unsigned char raw[8];
-    unsigned int i;
-
-    if (output_seek_raw(out, off + out->header_words) != 0)
-        return -1;
-    /*
-     * The host output is an update stream (w+b).  Optimizer peepholes read
-     * previously emitted words and can then resume a sequential write at the
-     * cached current offset.  ISO C requires a positioning operation when
-     * changing direction on an update stream.  Do it around these uncommon
-     * optimizer reads rather than forcing a seek for every emitted word.
-     */
-    if (fseek(out->file, 0L, SEEK_CUR) != 0)
-        return -1;
-    if (fread(raw, 8U, 1U, out->file) != 1U)
-        return -1;
-    out->word_pos = off + out->header_words + 1U;
-    if (fseek(out->file, 0L, SEEK_CUR) != 0)
-        return -1;
-    *word = DAS_W(0);
-    for (i = 0U; i < 8U; i++)
-        *word |= ((das_word_t)raw[i]) << (i * 8U);
-    *word &= DAS_WORD_MASK;
-#endif
-    return 0;
-}
-
-static int output_replace_word(struct das_output *out, unsigned int off,
-                               das_word_t word)
-{
-#ifdef DAS_NATIVE
-    unsigned int pos;
-    unsigned int index;
-
-    pos = off + out->header_words;
-    if (out->buffer_count == 0U || pos < out->buffer_first ||
-        pos >= out->buffer_first + out->buffer_count)
-        return -1;
-    index = pos - out->buffer_first;
-    out->buffer[index] = word & DAS_WORD_MASK;
-#else
-    if (output_seek_raw(out, off + out->header_words) != 0)
-        return -1;
-    if (write_words_host(out->file, &word, 1U) != 0)
-        return -1;
-    out->word_pos = off + out->header_words + 1U;
-#endif
-    return 0;
-}
-
-static int output_replace_word_reloc(struct das_output *out, unsigned int off,
-                                     das_word_t word, int reloc)
-{
-#ifndef DAS_NATIVE
-    if (out->object_mode) {
-        obj_reloc_remove_output(out, off);
-        if (reloc && output_object_relocate_word(out, off, &word, reloc) != 0)
-            return -1;
-        return output_replace_word(out, off, word);
-    }
-#endif
-    if (output_replace_word(out, off, word) != 0)
-        return -1;
-    if (reloc)
-        das_bitmap_set(out->relmap, off);
-    else
-        das_bitmap_clear(out->relmap, off);
-    return 0;
-}
-
-static int output_reopcode(struct das_output *out, unsigned int off,
-                           unsigned int opcode)
-{
-    das_word_t word;
-#ifdef DAS_NATIVE
-    unsigned int pos;
-    unsigned int index;
-
-    pos = off + out->header_words;
-    if (out->buffer_count == 0U || pos < out->buffer_first ||
-        pos >= out->buffer_first + out->buffer_count)
-        return -1;
-    index = pos - out->buffer_first;
-    word = out->buffer[index];
-    out->buffer[index] = (word & DAS_W(0777777777)) |
-        ((das_word_t)(opcode & 0777U) << 27);
-#else
-    unsigned char raw[8];
-    unsigned int i;
-
-    if (output_seek_raw(out, off + out->header_words) != 0)
-        return -1;
-    if (fread(raw, 8U, 1U, out->file) != 1U)
-        return -1;
-    out->word_pos = off + out->header_words + 1U;
-    word = DAS_W(0);
-    for (i = 0U; i < 8U; i++)
-        word |= ((das_word_t)raw[i]) << (i * 8U);
-    word = (word & DAS_W(0777777777)) |
-        ((das_word_t)(opcode & 0777U) << 27);
-    if (output_seek_raw(out, off + out->header_words) != 0)
-        return -1;
-    if (write_words_host(out->file, &word, 1U) != 0)
-        return -1;
-    out->word_pos = off + out->header_words + 1U;
-#endif
-    return 0;
-}
-#endif
 
 #if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 3
 static int output_emit_zeros(struct das_output *out, unsigned int off,
@@ -10227,17 +8665,17 @@ static int output_finish_object(struct das_output *out)
 #if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 2
 static int output_begin(struct das_output *out, FILE *file,
                         unsigned int entry, unsigned int image_words,
-                        unsigned int bss_words,
+                        unsigned int bss_words, unsigned int text_words,
                         das_word_t *relmap,
                         unsigned int relmap_words)
 {
-    das_word_t header[2];
+    das_word_t header[3];
 
     memset(out, 0, sizeof(*out));
     out->file = file;
     out->ctx = 0;
     out->object_mode = 0;
-    out->header_words = 2U;
+    out->header_words = 3U;
     out->relmap = relmap;
     out->relmap_words = relmap_words;
     out->image_words = image_words;
@@ -10246,9 +8684,10 @@ static int output_begin(struct das_output *out, FILE *file,
 #endif
     header[0] = DAS_WORD(DAS_MAGIC_DXR, entry);
     header[1] = DAS_WORD(image_words, bss_words);
-    if (write_words_host(file, header, 2U) != 0)
+    header[2] = DAS_WORD(text_words, 1024U);
+    if (write_words_host(file, header, 3U) != 0)
         return -1;
-    out->word_pos = 2U;
+    out->word_pos = 3U;
     return 0;
 }
 #endif /* native stage */
@@ -10287,7 +8726,7 @@ static int output_finish(struct das_output *out)
     if (output_flush(out) != 0)
         return -1;
 #endif
-    if (output_seek_raw(out, 2U + out->image_words) != 0)
+    if (output_seek_raw(out, 3U + out->image_words) != 0)
         return -1;
 #if defined(DAS_NATIVE) && !defined(DAS_NATIVE_PHASE1_ONLY)
     {
@@ -10786,16 +9225,6 @@ static int pass2_stmt(struct asmctx *c, int sec, unsigned int off,
     dot = sec_base(c, sec) + off;
     if (sec == DAS_SEC_BSS)
         return 0;
-#if DAS_ENABLE_OPTIMIZER
-    {
-        unsigned int opt_ac;
-        unsigned int opt_value;
-
-        if (opt_move_literal_immediate(parsed, &opt_ac, &opt_value))
-            return output_emit(out, dot,
-                das_enc_mem(0201U, opt_ac, 0, 0, opt_value), 0);
-    }
-#endif
     switch (parsed->token) {
     case DAS_TOK_RADIX:
         fprintf(stderr, DAS_DIAG("das: RADIX unsupported\n", "das: RADIX is not supported; DXR assembly uses octal constants by default\n"));
@@ -11487,15 +9916,6 @@ static int ir_store_begin(struct asmctx *c)
 #endif /* native stage */
 #endif
 
-#if DAS_ENABLE_OPTIMIZER
-static int ir_store_control(struct asmctx *c, unsigned int type)
-{
-    das_word_t header;
-
-    header = ((das_word_t)(type & DAS_IR_TYPE_MASK)) << DAS_IR_TYPE_SHIFT;
-    return wordfile_append(&c->ir_spill, &header, 1U);
-}
-#endif
 
 #if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 1
 static int ir_store_append_line(struct asmctx *c, const char *line)
@@ -11531,7 +9951,7 @@ static int ir_store_append_line(struct asmctx *c, const char *line)
 #endif /* native stage */
 
 #if !defined(DAS_PHASE2_PROGRAM)
-#if DAS_ENABLE_OPTIMIZER || !defined(DAS_NATIVE_PHASE1_ONLY)
+#if !defined(DAS_NATIVE_PHASE1_ONLY)
 #if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 3
 static int ir_store_read_line(struct asmctx *c, unsigned int *pos,
                               char *line, unsigned int *type)
@@ -11551,11 +9971,7 @@ static int ir_store_read_line(struct asmctx *c, unsigned int *pos,
     (*pos)++;
     *type = (unsigned int)((header >> DAS_IR_TYPE_SHIFT) &
         DAS_IR_TYPE_MASK);
-    if (*type != DAS_IR_LINE
-#if DAS_ENABLE_OPTIMIZER
-            && *type != DAS_IR_LAYOUT_LINE
-#endif
-            ) {
+    if (*type != DAS_IR_LINE) {
         line[0] = 0;
         return 0;
     }
@@ -11584,321 +10000,6 @@ static int ir_store_read_line(struct asmctx *c, unsigned int *pos,
 #endif
 
 
-#if !defined(DAS_PHASE2_PROGRAM) && !defined(DAS_NATIVE_PHASE2_ONLY) && \
-    DAS_ENABLE_OPTIMIZER
-static int ir_indexed_xct_targets(struct asmctx *c, int mark)
-{
-#ifdef DAS_NATIVE
-    char *line;
-    char *name;
-#else
-    char line_store[DAS_MAX_LINE];
-    char name_store[DAS_MAX_NAME + 1];
-    char *line;
-    char *name;
-#endif
-    struct das_parsed_line parsed;
-    unsigned int pos;
-    unsigned int type;
-    int found;
-
-#ifdef DAS_NATIVE
-    line = das_native_line;
-    name = das_native_inc;
-#else
-    line = line_store;
-    name = name_store;
-#endif
-    pos = 1U;
-    found = 0;
-    while (pos < c->ir_spill.words) {
-        if (ir_store_read_line(c, &pos, line, &type) != 0)
-            return -1;
-        if (type != DAS_IR_LINE && type != DAS_IR_LAYOUT_LINE)
-            continue;
-        if (parse_line_head(c, line, &parsed) == 0)
-            continue;
-        if (!opt_indexed_xct_symbol(&parsed, name, DAS_MAX_NAME + 1U))
-            continue;
-        found = 1;
-        if (mark)
-            mark_indexed_xct_target(c, name);
-    }
-    return found;
-}
-
-static void pass1_reset_semantics_for_ir_replay(struct asmctx *c)
-{
-    memset(c->sym_store.heads, 0, sizeof(c->sym_store.heads));
-    memset(c->sym_store.cache, 0, sizeof(c->sym_store.cache));
-    c->sym_store.spill.words = 0U;
-    c->sym_store.records = 0U;
-    c->forward_records = 0U;
-    c->sym_store.lookups = 0U;
-    c->sym_store.probes = 0U;
-
-    c->lit_store.spill.words = 0U;
-    c->lit_store.records = 0U;
-    c->lit_store.words = 0U;
-    c->lit_store.image_words = 0U;
-    c->lit_store.read_next = 0U;
-    c->lit_store.read_pos = 0U;
-    c->lit_store.read_count = 0U;
-    c->lit_store.read_records = 0U;
-
-    memset(c->loc, 0, sizeof(c->loc));
-    c->entry = 0U;
-    c->entry_name[0] = 0;
-    c->source_serial = 0U;
-    c->set_serial = 0U;
-#if DAS_ENABLE_OPTIMIZER
-    c->opt_skip_next = 0U;
-    c->opt_current_may_be_skipped = 0U;
-#endif
-    opt_reset(c);
-#ifndef DAS_NATIVE
-    c->obj_global_count = 0U;
-    c->obj_reloc_count = 0U;
-#if !defined(DAS_NATIVE_PHASE1_ONLY)
-    c->obj_extended = 0;
-#endif
-#endif
-}
-
-static int pass1_replay_ir(struct asmctx *c)
-{
-#ifdef DAS_NATIVE
-    char *line;
-#else
-    char line_store[DAS_MAX_LINE];
-    char *line;
-#endif
-    unsigned int pos;
-    unsigned int type;
-    int sec;
-
-#ifdef DAS_NATIVE
-    line = das_native_line;
-#else
-    line = line_store;
-#endif
-    sec = DAS_SEC_TEXT;
-    pos = 1U;
-    while (pos < c->ir_spill.words) {
-        if (ir_store_read_line(c, &pos, line, &type) != 0)
-            return 1;
-        if (type == DAS_IR_RESET) {
-            opt_reset(c);
-            continue;
-        }
-        if (type == DAS_IR_GUARD) {
-#if DAS_ENABLE_OPTIMIZER
-            c->opt_skip_next |= DAS_OPT_GUARD_NEXT;
-#endif
-            continue;
-        }
-        if (type == DAS_IR_LAYOUT_LINE) {
-            opt_reset(c);
-            c->opt_skip_next |= DAS_OPT_GUARD_NEXT;
-        } else if (type != DAS_IR_LINE)
-            return 1;
-        if (source_advance(c) || pass1_line(c, line, &sec) != 0)
-            return 1;
-    }
-    return 0;
-}
-
-/* A fixed displacement from the location counter denotes a physical
- * word, not a symbol that can be relocated after a peephole removes words.
- * Record its inclusive span in the unoptimized section layout.  Unknown
- * expressions (e.g. indexed or literal-pool targets) have no provable
- * span, so preserve the entire unit in that exceptional case. */
-struct opt_layout_line {
-    unsigned int record, sec, first, last, variable_padding;
-};
-struct opt_layout_span {
-    unsigned int sec, first, last;
-};
-
-static int opt_relative_offset(const char *operand, long *offset)
-{
-    const char *p = operand;
-    unsigned long n = 0;
-    int negative;
-    if (!p || *p++ != '.')
-        return 0;
-    while (isspace((unsigned char)*p)) p++;
-    if (!*p) { *offset = 0; return 1; }
-    if (*p != '+' && *p != '-') return 0;
-    negative = *p++ == '-';
-    while (isspace((unsigned char)*p)) p++;
-    if (*p < '0' || *p > '7') return 0;
-    while (*p >= '0' && *p <= '7') {
-        n = n * 8UL + (unsigned long)(*p++ - '0');
-        if (n > DAS_HALF_MASK) return 0;
-    }
-    while (isspace((unsigned char)*p)) p++;
-    if (*p) return 0;
-    *offset = negative ? -(long)n : (long)n;
-    return 1;
-}
-
-static int opt_layout_span_compare(const void *av, const void *bv)
-{
-    const struct opt_layout_span *a = av, *b = bv;
-    if (a->sec != b->sec) return a->sec < b->sec ? -1 : 1;
-    if (a->first != b->first) return a->first < b->first ? -1 : 1;
-    return 0;
-}
-
-static int pass1_mark_relative_layout(struct asmctx *c)
-{
-    struct opt_layout_line *lines = NULL;
-    struct opt_layout_span *spans = NULL;
-    size_t nl = 0, ns = 0, lc = 0, sc = 0, i, j;
-    size_t cursor[4] = {0, 0, 0, 0};
-    unsigned int pos = 1U, type, record, first;
-    int sec = DAS_SEC_TEXT, oldsec, unknown = 0, rc = 1;
-    int saved_optimize = das_optimize;
-    char line[DAS_MAX_LINE];
-    struct das_parsed_line parsed;
-
-    pass1_reset_semantics_for_ir_replay(c);
-    das_optimize = 0;
-    while (pos < c->ir_spill.words) {
-        long offset = 0, target;
-        int relative = 0, known = 0, variable_padding = 0;
-        record = pos;
-        if (ir_store_read_line(c, &pos, line, &type) != 0) goto done;
-        if (type != DAS_IR_LINE) continue;
-        oldsec = sec;
-        first = c->loc[sec];
-        if (parse_line_head(c, line, &parsed) && parsed.stmt != 0) {
-            variable_padding = parsed.token == DAS_TOK_ALIGN
-                || parsed.token == DAS_TOK_ORG
-                || parsed.token == DAS_TOK_BLOCK
-                || parsed.token == DAS_TOK_SPACE
-                || parsed.token == DAS_TOK_BYTE;
-        }
-        if (parsed.stmt != 0 && opt_operand_uses_dot(parsed.rest)) {
-            relative = 1;
-            /* JRST and other implicit-AC forms have no parsed operand
-             * pointer; their complete operand is in rest. */
-            known = parsed.token == DAS_TOK_OTHER
-                && opt_relative_offset(parsed.has_operand_ac
-                    ? parsed.operand : parsed.rest, &offset);
-        }
-        if (source_advance(c) || pass1_line(c, line, &sec) != 0) goto done;
-        if (c->loc[oldsec] < first) unknown = 1;
-        if (nl == lc) {
-            struct opt_layout_line *next;
-            lc = lc ? lc * 2U : 128U;
-            next = realloc(lines, lc * sizeof(*lines));
-            if (!next) goto done;
-            lines = next;
-        }
-        lines[nl].record = record;
-        lines[nl].sec = (unsigned int)oldsec;
-        lines[nl].first = first;
-        lines[nl].variable_padding = (unsigned int)variable_padding;
-        lines[nl++].last = c->loc[oldsec];
-        if (!relative) continue;
-        target = (long)first + offset;
-        if (!known || target < 0 || target > (long)DAS_HALF_MASK
-                || c->loc[oldsec] != first + 1U) {
-            unknown = 1;
-            continue;
-        }
-        if (ns == sc) {
-            struct opt_layout_span *next;
-            sc = sc ? sc * 2U : 16U;
-            next = realloc(spans, sc * sizeof(*spans));
-            if (!next) goto done;
-            spans = next;
-        }
-        spans[ns].sec = (unsigned int)oldsec;
-        spans[ns].first = target < (long)first ? (unsigned int)target : first;
-        spans[ns++].last = target > (long)first ? (unsigned int)target : first;
-    }
-    /* Targets outside ordinary section words may refer to a literal or
-     * another section.  Do not assume a section-local span for those. */
-    for (i = 0; i < ns; i++)
-        if (spans[i].last >= c->loc[spans[i].sec]) unknown = 1;
-    if (ns) qsort(spans, ns, sizeof(*spans), opt_layout_span_compare);
-    for (i = 0, j = 0; i < ns; i++) {
-        if (j && spans[j-1].sec == spans[i].sec
-                && spans[j-1].last + 1U >= spans[i].first) {
-            if (spans[i].last > spans[j-1].last)
-                spans[j-1].last = spans[i].last;
-        } else spans[j++] = spans[i];
-    }
-    ns = j;
-    /* A fold before a relative branch can change the padding inserted by
-     * a directive inside its span. Preserve the unit when fixed distance
-     * cannot be proved independently of that padding. */
-    for (i = 0; !unknown && i < nl; i++) {
-        if (!lines[i].variable_padding) continue;
-        for (j = 0; j < ns; j++) {
-            if (lines[i].sec == spans[j].sec
-                    && lines[i].first <= spans[j].last
-                    && lines[i].last >= spans[j].first) {
-                unknown = 1;
-                break;
-            }
-        }
-    }
-    for (i = 0; i < nl; i++) {
-        das_word_t header;
-        int guard = unknown;
-        /* Also protect labels at the target, so a preceding deferred
-         * branch cannot be folded into the protected word. */
-        j = cursor[lines[i].sec];
-        while (!guard && j < ns
-                && (spans[j].sec < lines[i].sec
-                    || (spans[j].sec == lines[i].sec
-                        && spans[j].last < lines[i].first)))
-            j++;
-        cursor[lines[i].sec] = j;
-        if (!guard && j < ns && spans[j].sec == lines[i].sec
-                && (lines[i].last > spans[j].first
-                    || (lines[i].first == lines[i].last
-                        && lines[i].first >= spans[j].first)))
-            guard = 1;
-        if (!guard) continue;
-        if (wordfile_read(&c->ir_spill, lines[i].record, &header, 1U)) goto done;
-        header = (header & DAS_HALF_MASK)
-            | ((das_word_t)DAS_IR_LAYOUT_LINE << DAS_IR_TYPE_SHIFT);
-        if (wordfile_seek(&c->ir_spill, lines[i].record)
-                || wordfile_write(&c->ir_spill, &header, 1U)) goto done;
-    }
-    rc = 0;
-done:
-    free(lines);
-    free(spans);
-    das_optimize = saved_optimize;
-    return rc;
-}
-
-/* The expanded IR is already available after pass 1.  If it contains an
- * indexed symbolic XCT, replay only the semantic/layout pass with every XCT
- * table target marked up front.  This handles both forward and backward table
- * references without a fixed-RAM target set and without penalizing sources
- * that do not use indexed XCT dispatch. */
-static int pass1_replay_indexed_xct(struct asmctx *c)
-{
-    /* Sources without indexed XCT or relative location references keep
-     * the normal fast path and parser-work accounting. */
-    int indexed = find_indexed_xct_marker(c, "");
-    if (!indexed && !c->opt_relative_seen)
-        return 0;
-    if (c->opt_relative_seen && pass1_mark_relative_layout(c))
-        return 1;
-    pass1_reset_semantics_for_ir_replay(c);
-    if (indexed && ir_indexed_xct_targets(c, 1) <= 0)
-        return 1;
-    return pass1_replay_ir(c);
-}
-#endif
 
 #endif
 
@@ -11955,10 +10056,6 @@ static int phase_export_stream(struct asmctx *c, FILE *out)
     int rc;
 
     flags = 0U;
-#if DAS_ENABLE_OPTIMIZER
-    if (das_optimize)
-        flags |= DAS_PHASE_F_OPTIMIZE;
-#endif
     if (das_strict_base)
         flags |= DAS_PHASE_F_STRICT_BASE;
     if (das_kernel_mode)
@@ -12073,9 +10170,10 @@ static int phase_import_state(struct asmctx *c, struct host_word_input *in,
             return -1;
     }
     flags = (unsigned int)state[0];
-#if DAS_ENABLE_OPTIMIZER
-    das_optimize = (flags & DAS_PHASE_F_OPTIMIZE) != 0U;
-#endif
+    /* Old optimized phase streams cannot be replayed without rewriting. */
+    if ((flags & ~(DAS_PHASE_F_STRICT_BASE | DAS_PHASE_F_KERNEL |
+            DAS_PHASE_F_OBJECT)) != 0U)
+        return -1;
     das_strict_base = (flags & DAS_PHASE_F_STRICT_BASE) != 0U;
     das_kernel_mode = (flags & DAS_PHASE_F_KERNEL) != 0U;
     c->object_mode = (flags & DAS_PHASE_F_OBJECT) != 0U;
@@ -13418,36 +11516,6 @@ static int pass1_ir_line(struct asmctx *c, char *line, int *sec)
     return pass1_line(c, line, sec);
 }
 
-static int pass1_ir_reset(struct asmctx *c)
-{
-#if DAS_ENABLE_OPTIMIZER
-    opt_reset(c);
-    if (ir_store_control(c, DAS_IR_RESET) != 0) {
-        fprintf(stderr, DAS_DIAG("das: ir scratch\n",
-            "das: cannot retain optimizer phase barrier\n"));
-        return 1;
-    }
-#else
-    (void)c;
-#endif
-    return 0;
-}
-
-static int pass1_ir_guard(struct asmctx *c)
-{
-#if DAS_ENABLE_OPTIMIZER
-    c->opt_skip_next |= DAS_OPT_GUARD_NEXT;
-    if (ir_store_control(c, DAS_IR_GUARD) != 0) {
-        fprintf(stderr, DAS_DIAG("das: ir scratch\n",
-            "das: cannot retain labeled-entry phase barrier\n"));
-        return 1;
-    }
-#else
-    (void)c;
-#endif
-    return 0;
-}
-
 #ifndef DAS_NATIVE_STAGE
 static int pass1_macro_invoke(struct asmctx *c, const char *source_path,
                               const char *label, unsigned int def_pos,
@@ -13484,13 +11552,6 @@ static int pass1_macro_invoke(struct asmctx *c, const char *source_path,
 
         strcopy(label_line, label, sizeof(label_line));
         if (pass1_ir_line(c, label_line, sec))
-            return 1;
-        /*
-         * The invocation label names the first emitted expansion word.  The
-         * expanded source line itself carries no label, so keep a conservative
-         * one-word optimizer barrier to preserve labeled/XCT entry semantics.
-         */
-        if (pass1_ir_guard(c))
             return 1;
     }
     frame.def_pos = def_pos;
@@ -13569,8 +11630,6 @@ static int pass1_rept_body(struct asmctx *c, const char *source_path,
         if (conditional_line(c, tmp, cond, dot, &handled))
             goto fail;
         if (handled) {
-            if (pass1_ir_reset(c))
-                goto fail;
             continue;
         }
         if (!cond_active(cond)) {
@@ -13580,8 +11639,6 @@ static int pass1_rept_body(struct asmctx *c, const char *source_path,
                     "das: .macro/.endm directives are not allowed inside .rept bodies\n"));
                 goto fail;
             }
-            if (pass1_ir_reset(c))
-                goto fail;
             continue;
         }
         strcopy(tmp, line, DAS_MAX_LINE);
@@ -13637,8 +11694,6 @@ static int pass1_rept_body(struct asmctx *c, const char *source_path,
                     goto fail;
             }
             pos = after_end;
-            if (pass1_ir_reset(c))
-                goto fail;
             continue;
         }
         {
@@ -13670,8 +11725,6 @@ static int pass1_rept_body(struct asmctx *c, const char *source_path,
             goto fail;
         }
         if (ir > 0) {
-            if (pass1_ir_reset(c))
-                goto fail;
 #ifdef DAS_NATIVE
             dirname_of(source_path, dir, dir_cap);
             join_path(dir, inc, path, path_cap);
@@ -13741,12 +11794,6 @@ static int pass1_file(struct asmctx *c, const char *infile, int *sec,
     int lr;
     unsigned int cond_start_depth;
     cond_start_depth = cond->depth;
-#if DAS_ENABLE_OPTIMIZER
-    if (depth == 0) {
-        c->opt_skip_next = 0U;
-        c->opt_current_may_be_skipped = 0U;
-    }
-#endif
     if (depth > (int)DAS_MAX_INCLUDE_DEPTH) {
         fprintf(stderr, DAS_DIAG("das: include deep\n", "das: include nesting too deep\n"));
         return 1;
@@ -13848,9 +11895,6 @@ static int pass1_file(struct asmctx *c, const char *infile, int *sec,
                 goto fail;
             }
             if (handled) {
-                if (pass1_ir_reset(c)) {
-                    goto fail;
-                }
                 continue;
             }
             if (!cond_active(cond)) {
@@ -13860,9 +11904,6 @@ static int pass1_file(struct asmctx *c, const char *infile, int *sec,
                 mkind = macro_structure_kind(c, tmp);
                 if (mkind == 1 && discard_macro_body(c, &reader, line, tmp
                         ) != 0) {
-                    goto fail;
-                }
-                if (pass1_ir_reset(c)) {
                     goto fail;
                 }
                 continue;
@@ -13888,9 +11929,6 @@ static int pass1_file(struct asmctx *c, const char *infile, int *sec,
                 }
                 if (capture_macro_body(c, &reader, line, line, tmp, &macro_pos
                         ) != 0) {
-                    goto fail;
-                }
-                if (pass1_ir_reset(c)) {
                     goto fail;
                 }
                 continue;
@@ -13938,9 +11976,6 @@ static int pass1_file(struct asmctx *c, const char *infile, int *sec,
                 if (capture_rept_body(c, &reader, line, tmp,
                         rept_depth + 1U, &body_first, &body_after
                         ) != 0) {
-                    goto fail;
-                }
-                if (pass1_ir_reset(c)) {
                     goto fail;
                 }
                 if (kind == DAS_REPT_BLOCK) {
@@ -13995,9 +12030,6 @@ static int pass1_file(struct asmctx *c, const char *infile, int *sec,
             goto fail;
         }
         if (ir > 0) {
-            if (pass1_ir_reset(c)) {
-                goto fail;
-            }
             dirname_of(infile, dir, dir_cap);
             join_path(dir, inc, path, path_cap);
             if (pass1_file(c, path, sec, depth + 1, input_format, cond,
@@ -14209,7 +12241,7 @@ static int das_expansion_v1(struct asmctx *c, const char *infile,
     unsigned int def;
     char label[DAS_MAX_NAME+2U];
     int kind, handled, rc;
-    unsigned int reset;
+
 
     f = das_exp_frames_v1;
     memset(f,0,sizeof(*f));
@@ -14251,7 +12283,6 @@ static int das_expansion_v1(struct asmctx *c, const char *infile,
         if (conditional_line(c,tmp,cond,dot,&handled))
             goto fail;
         if (handled) {
-            if (pass1_ir_reset(c)) goto fail;
             continue;
         }
         strcopy(tmp,line,DAS_MAX_LINE);
@@ -14262,14 +12293,12 @@ static int das_expansion_v1(struct asmctx *c, const char *infile,
             if (f->kind == DAS_EXP_FILE && kind == 1 &&
                 discard_macro_body(c,&r.reader,line,tmp) != 0)
                 goto fail;
-            if (pass1_ir_reset(c)) goto fail;
             continue;
         }
         if (kind != 0) {
             if (f->kind != DAS_EXP_FILE || kind != 1 || f->macro_depth != 0U)
                 goto fail;
-            if (capture_macro_body(c,&r.reader,line,line,tmp,&def) != 0 ||
-                pass1_ir_reset(c))
+            if (capture_macro_body(c,&r.reader,line,line,tmp,&def) != 0)
                 goto fail;
             continue;
         }
@@ -14290,10 +12319,9 @@ static int das_expansion_v1(struct asmctx *c, const char *infile,
                         goto fail;
                 }
                 if (capture_rept_body(c,&r.reader,line,tmp,
-                        f->rept_depth+1U,&first,&after) != 0 ||
-                    pass1_ir_reset(c))
+                        f->rept_depth+1U,&first,&after) != 0)
                     goto fail;
-                reset = 0U;
+
             } else {
                 first = f->u.body.pos;
                 if (rept_find_end(c,first,f->u.body.after,&after,&end) != 0)
@@ -14304,7 +12332,7 @@ static int das_expansion_v1(struct asmctx *c, const char *infile,
                     if (iter_store_spec(c,tmp,&name,&values,&count) != 0)
                         goto fail;
                 }
-                reset = 1U;
+
             }
             n = das_exp_push_v1(f,&r,format,kind,cond->depth);
             if (!n) goto fail;
@@ -14317,7 +12345,7 @@ static int das_expansion_v1(struct asmctx *c, const char *infile,
                 active->parent = iter;
                 ++f->iter_depth;
             }
-            f->reset_after = reset;
+
             f->u.body.first = first;
             f->u.body.after = after;
             f->u.body.left = count;
@@ -14332,7 +12360,7 @@ static int das_expansion_v1(struct asmctx *c, const char *infile,
             &def,&first,&after,f->macro_depth,macro,iter);
         if (rc < 0) goto fail;
         if (rc > 0) {
-            if (label[0] && (pass1_ir_line(c,label,sec) || pass1_ir_guard(c)))
+            if (label[0] && pass1_ir_line(c,label,sec))
                 goto fail;
             n = das_exp_push_v1(f,&r,format,DAS_EXP_MACRO,cond->depth);
             if (!n) goto fail;
@@ -14349,7 +12377,7 @@ static int das_expansion_v1(struct asmctx *c, const char *infile,
         rc = parse_include_line(tmp,inc,DAS_MAX_LINE);
         if (rc < 0) goto fail;
         if (rc > 0) {
-            if (f->depth >= DAS_MAX_INCLUDE_DEPTH || pass1_ir_reset(c))
+            if (f->depth >= DAS_MAX_INCLUDE_DEPTH)
                 goto fail;
             if (f->depth == 0U)
                 dirname_of(infile,tmp,KPATH_MAX_CHARS+1U);
@@ -14384,12 +12412,11 @@ completed:
 pop_frame:
         if (f == das_exp_frames_v1)
             return 0;
-        reset = f->reset_after;
+
         --f;
         if (f->kind == DAS_EXP_FILE)
             das_exp_resume_v1(f,&r,format);
-        if (reset && pass1_ir_reset(c))
-            goto fail;
+
     }
 
 fail:
@@ -14407,142 +12434,6 @@ fail:
 
 
 #if !defined(DAS_NATIVE_PHASE1_ONLY)
-#if DAS_ENABLE_OPTIMIZER
-static int opt_store_forward_emitted(struct asmctx *c,
-                                     struct das_parsed_line *parsed,
-                                     struct das_output *out,
-                                     unsigned int off)
-{
-    das_word_t word;
-    unsigned int dst;
-    int reloc;
-
-    if (!das_optimize || !c->opt_prev_store || c->opt_prev_mem != 1U ||
-        parsed->label != 0 || parsed->token != DAS_TOK_OTHER ||
-        parsed->mnemonic != DAS_OP4('M','O','V','E'))
-        return 0;
-    if (output_read_word(out, off, &word) != 0)
-        return 0;
-    reloc = output_reloc_present(out, off);
-    if ((word & DAS_W(037777777)) != c->opt_prev_store_ea ||
-        reloc != c->opt_prev_store_reloc || off == 0U ||
-        !output_reloc_same(out, off - 1U, off))
-        return 0;
-    dst = (unsigned int)((word >> 23) & DAS_W(017));
-    word = das_enc_mem(0200U, dst, 0, 0, c->opt_prev_store_ac);
-    if (output_replace_word_reloc(out, off, word, 0) != 0)
-        return -1;
-    return 1;
-}
-
-static void opt_record_store_word(struct asmctx *c,
-                                  struct das_parsed_line *parsed,
-                                  struct das_output *out,
-                                  unsigned int off)
-{
-    das_word_t word;
-
-    c->opt_prev_store = 0U;
-    if (!das_optimize || c->opt_prev_mem != 2U || parsed->label != 0 ||
-        parsed->token != DAS_TOK_OTHER || parsed->mnemonic != DAS_OP5('M','O','V','E','M'))
-        return;
-    if (output_read_word(out, off, &word) != 0)
-        return;
-    c->opt_prev_store = 1U;
-    c->opt_prev_store_ac = (unsigned int)((word >> 23) & DAS_W(017));
-    c->opt_prev_store_ea = word & DAS_W(037777777);
-    c->opt_prev_store_reloc = output_reloc_present(out, off);
-}
-
-static int pass2_emit_pending_jump_jrst(struct asmctx *c, int *sec,
-                                        unsigned int loc[4],
-                                        struct das_output *out)
-{
-    const char *target2;
-    unsigned int y;
-    unsigned int dot;
-    int ind;
-    int xr;
-    int reloc;
-    das_word_t word;
-
-    if (!das_optimize || c->opt_prev_mem != DAS_OPT_MEM_JUMP_JRST)
-        return 0;
-    target2 = c->opt_prev_mem_ea + DAS_OPT_BRANCH_TARGET2;
-    dot = sec_base(c, *sec) + loc[*sec];
-    if (parse_ea(c, (char *)target2, dot, &y, &ind, &xr, &reloc) != 0)
-        return -1;
-    word = das_enc_mem(0254U, 0U, ind, xr, y);
-    if (output_emit(out, dot, word, reloc) != 0)
-        return -1;
-    loc[*sec]++;
-    opt_reset(c);
-    return 0;
-}
-
-static int pass2_fold_jump_jrst(struct asmctx *c, int *sec,
-                                unsigned int loc[4],
-                                struct das_output *out)
-{
-    const char *target2;
-    unsigned int packed;
-    unsigned int opcode;
-    unsigned int ac;
-    unsigned int y;
-    unsigned int dot;
-    int ind;
-    int xr;
-    int reloc;
-    das_word_t word;
-
-    if (!das_optimize || c->opt_prev_mem != DAS_OPT_MEM_JUMP_JRST ||
-        loc[*sec] == 0U)
-        return -1;
-    target2 = c->opt_prev_mem_ea + DAS_OPT_BRANCH_TARGET2;
-    packed = c->opt_prev_mem_ac;
-    opcode = (packed >> 4) & 0777U;
-    ac = packed & 017U;
-    if (opcode < 0321U || opcode > 0327U || opcode == 0324U)
-        return -1;
-    dot = sec_base(c, *sec) + loc[*sec] - 1U;
-    if (parse_ea(c, (char *)target2, dot, &y, &ind, &xr, &reloc) != 0)
-        return -1;
-    if (ind != 0 || xr != 0)
-        return -1;
-    word = das_enc_mem(opcode ^ 04U, ac, 0, 0, y);
-    if (output_replace_word_reloc(out, dot, word, reloc) != 0)
-        return -1;
-    opt_reset(c);
-    return 0;
-}
-
-static int pass2_emit_pending_jrst(struct asmctx *c, int *sec,
-                                   unsigned int loc[4],
-                                   struct das_output *out)
-{
-    unsigned int y;
-    unsigned int dot;
-    int ind;
-    int xr;
-    int reloc;
-    das_word_t word;
-
-    if (!das_optimize || c->opt_prev_mem != DAS_OPT_MEM_JRST_TARGET)
-        return 0;
-    dot = sec_base(c, *sec) + loc[*sec];
-    if (parse_ea(c, c->opt_prev_mem_ea, dot, &y, &ind, &xr, &reloc) != 0)
-        return -1;
-    word = das_enc_mem(0254U, 0U, ind, xr, y);
-    if (output_emit(out, dot, word, reloc) != 0)
-        return -1;
-    loc[*sec]++;
-    opt_reset(c);
-    return 0;
-}
-#else
-#define pass2_emit_pending_jump_jrst(c, sec, loc, out) (0)
-#define pass2_emit_pending_jrst(c, sec, loc, out) (0)
-#endif
 
 #if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 3
 static int pass2_line(struct asmctx *c, char *line, int *sec,
@@ -14555,278 +12446,6 @@ static int pass2_line(struct asmctx *c, char *line, int *sec,
     c->eval_section = *sec;
     if (parse_line_head(c, line, &parsed) == 0)
         return 0;
-#if DAS_ENABLE_OPTIMIZER
-    if (opt_jump_jrst_next_label(c, &parsed)) {
-        if (pass2_fold_jump_jrst(c, sec, loc, out) != 0)
-            return 1;
-    } else if (das_optimize &&
-               c->opt_prev_mem == DAS_OPT_MEM_JUMP_JRST) {
-        if (pass2_emit_pending_jump_jrst(c, sec, loc, out) != 0)
-            return 1;
-    }
-    if (opt_jrst_next_label(c, &parsed)) {
-        opt_reset(c);
-    } else if (das_optimize &&
-               c->opt_prev_mem == DAS_OPT_MEM_JRST_TARGET) {
-        if (pass2_emit_pending_jrst(c, sec, loc, out) != 0)
-            return 1;
-    }
-    opt_begin_line(c, &parsed);
-    if (!c->opt_current_may_be_skipped &&
-        opt_jump_jrst_transition(c, &parsed))
-        return 0;
-    if (!c->opt_current_may_be_skipped && parsed.label == 0 &&
-        das_optimize && opt_direct_jrst_symbol(&parsed, c->opt_prev_mem_ea,
-            sizeof(c->opt_prev_mem_ea))) {
-        opt_reset(c);
-        c->opt_prev_mem = DAS_OPT_MEM_JRST_TARGET;
-        return 0;
-    }
-    if (opt_finish_pending_push(c, &parsed)) {
-        das_word_t move_word;
-        das_word_t current_word;
-        das_word_t push_word;
-        unsigned int first_off;
-        unsigned int second_off;
-        int current_reloc;
-
-        if (loc[*sec] < 2U)
-            return 1;
-        first_off = sec_base(c, *sec) + loc[*sec] - 2U;
-        second_off = first_off + 1U;
-        if (output_read_word(out, first_off, &move_word) != 0)
-            return 1;
-        {
-            unsigned int expected_opcode;
-
-            if (c->opt_pending_push_kind == 3U)
-                expected_opcode = 0201U;
-            else if (c->opt_pending_push_kind == 4U)
-                expected_opcode = 0414U;
-            else
-                expected_opcode = 0200U;
-            if (((move_word >> 27) & DAS_W(0777)) !=
-                    (das_word_t)expected_opcode ||
-                ((move_word >> 23) & DAS_W(017)) !=
-                    c->opt_pending_push_temp)
-                return 1;
-        }
-        push_word = (move_word & ~((das_word_t)DAS_W(017) << 23)) |
-            ((das_word_t)c->opt_pending_push_ac << 23);
-        if (output_replace_word(out, first_off, push_word) != 0)
-            return 1;
-        if (parse_instruction_word(c, parsed.stmt, second_off,
-                &current_word, &current_reloc, 0) <= 0)
-            return 1;
-        if (output_replace_word_reloc(out, second_off, current_word,
-                current_reloc) != 0)
-            return 1;
-        opt_reset(c);
-        opt_record_prev(c, &parsed);
-        return 0;
-    }
-    {
-        unsigned int overwrite_ac;
-
-        if (opt_overwrite_prev(c, &parsed, &overwrite_ac)) {
-            das_word_t word;
-            int reloc;
-            unsigned int dot;
-
-            if (loc[*sec] == 0U)
-                return 1;
-            dot = sec_base(c, *sec) + loc[*sec] - 1U;
-            if (parse_instruction_word(c, parsed.stmt, dot, &word, &reloc, 0) <= 0)
-                return 1;
-            if (output_replace_word_reloc(out, dot, word, reloc) != 0)
-                return 1;
-            c->opt_prev_store = 0U;
-            opt_record_prev(c, &parsed);
-            return 0;
-        }
-    }
-    if (opt_redundant_mem_pair(c, &parsed))
-        return 0;
-    {
-        unsigned int opcode;
-
-        if (opt_move_unary_fold(c, &parsed, &opcode)) {
-            if (loc[*sec] == 0U)
-                return 1;
-            if (output_reopcode(out,
-                    sec_base(c, *sec) + loc[*sec] - 1U, opcode) != 0)
-                return 1;
-            opt_reset(c);
-            return 0;
-        }
-    }
-    {
-        unsigned int opcode;
-
-        if (opt_move_skip_fold(c, &parsed, &opcode)) {
-            if (loc[*sec] == 0U)
-                return 1;
-            if (output_reopcode(out,
-                    sec_base(c, *sec) + loc[*sec] - 1U, opcode) != 0)
-                return 1;
-            opt_reset(c);
-            return 0;
-        }
-    }
-    if (opt_lshr_andi_redundant(c, &parsed)) {
-        opt_reset(c);
-        return 0;
-    }
-    if (opt_movei_hrrz_redundant(c, &parsed)) {
-        opt_reset(c);
-        return 0;
-    }
-    if (opt_zero_store(c, &parsed)) {
-        das_word_t word;
-        int reloc;
-        unsigned int dot;
-
-        if (loc[*sec] == 0U)
-            return 1;
-        dot = sec_base(c, *sec) + loc[*sec];
-        if (parse_instruction_word(c, parsed.stmt, dot, &word, &reloc, 0) <= 0)
-            return 1;
-        word = (word & DAS_W(0777777777)) | (DAS_W(0403) << 27);
-        if (output_replace_word_reloc(out,
-                sec_base(c, *sec) + loc[*sec] - 1U, word, reloc) != 0)
-            return 1;
-        opt_reset(c);
-        return 0;
-    }
-    {
-        unsigned int zero_ac;
-
-        if (opt_zero_move_pair(c, &parsed, &zero_ac)) {
-            das_word_t word;
-
-            if (loc[*sec] == 0U)
-                return 1;
-            word = das_enc_mem(0403U, c->opt_prev_zero_ac,
-                0, 0, zero_ac);
-            if (output_replace_word(out,
-                    sec_base(c, *sec) + loc[*sec] - 1U, word) != 0)
-                return 1;
-            opt_reset(c);
-            return 0;
-        }
-    }
-    {
-        unsigned int zero_ac;
-
-        if (opt_zero_pair(c, &parsed, &zero_ac)) {
-            das_word_t word;
-
-            if (loc[*sec] == 0U)
-                return 1;
-            word = das_enc_mem(0403U, c->opt_prev_zero_ac,
-                0, 0, zero_ac);
-            if (output_replace_word(out,
-                    sec_base(c, *sec) + loc[*sec] - 1U, word) != 0)
-                return 1;
-            opt_reset(c);
-            return 0;
-        }
-    }
-    {
-        unsigned int opt_ac;
-        unsigned int opt_value;
-
-        if (opt_immediate_fold(c, &parsed, &opt_ac, &opt_value)) {
-            das_word_t word;
-
-            if (loc[*sec] == 0U)
-                return 1;
-            word = das_enc_mem(0201U, opt_ac, 0, 0, opt_value);
-            if (output_replace_word(out,
-                    sec_base(c, *sec) + loc[*sec] - 1U, word) != 0)
-                return 1;
-            opt_set_prev_immediate(c, opt_ac, opt_value);
-            return 0;
-        }
-    }
-    {
-        unsigned int opt_ac;
-        unsigned int opt_value;
-        das_word_t word;
-
-        if (opt_movei_right_shift_fold(c, &parsed, &opt_ac, &opt_value)) {
-            if (loc[*sec] == 0U)
-                return 1;
-            word = das_enc_mem(0201U, opt_ac, 0, 0, opt_value);
-            if (output_replace_word(out,
-                    sec_base(c, *sec) + loc[*sec] - 1U, word) != 0)
-                return 1;
-            opt_set_prev_immediate(c, opt_ac, opt_value);
-            return 0;
-        }
-    }
-    if (opt_movei_test_nonskip(c, &parsed)) {
-        c->opt_skip_next &= ~DAS_OPT_GUARD_NEXT;
-        return 0;
-    }
-    {
-        unsigned int opt_ac;
-        das_word_t word;
-
-        if (opt_movei_movn_fold(c, &parsed, &opt_ac)) {
-            if (loc[*sec] == 0U)
-                return 1;
-            word = das_enc_mem(0211U, opt_ac, 0, 0,
-                c->opt_prev_immediate_value);
-            if (output_replace_word(out,
-                    sec_base(c, *sec) + loc[*sec] - 1U, word) != 0)
-                return 1;
-            opt_reset(c);
-            return 0;
-        }
-    }
-    {
-        unsigned int opt_ac;
-        unsigned int opcode;
-        das_word_t word;
-
-        if (opt_movei_unary_immediate_fold(c, &parsed, &opt_ac, &opcode)) {
-            if (loc[*sec] == 0U)
-                return 1;
-            word = das_enc_mem(opcode, opt_ac, 0, 0,
-                c->opt_prev_immediate_value);
-            if (output_replace_word(out,
-                    sec_base(c, *sec) + loc[*sec] - 1U, word) != 0)
-                return 1;
-            opt_reset(c);
-            return 0;
-        }
-    }
-    {
-        int fold;
-
-        fold = opt_halfword_fold(c, &parsed);
-        if (fold != DAS_OPT_FOLD_NONE) {
-            unsigned int opcode;
-
-            if (loc[*sec] == 0U)
-                return 1;
-            if (fold == DAS_OPT_FOLD_HLRZ)
-                opcode = 0554U;
-            else if (fold == DAS_OPT_FOLD_HRLZ)
-                opcode = 0514U;
-            else
-                opcode = 0550U;
-            if (output_reopcode(out,
-                    sec_base(c, *sec) + loc[*sec] - 1U, opcode) != 0)
-                return 1;
-            opt_reset(c);
-            return 0;
-        }
-    }
-    if (opt_drop_line(c, &parsed))
-        return 0;
-#endif
     if (parsed.stmt == 0)
         return 0;
     switch (parsed.token) {
@@ -14873,9 +12492,6 @@ static int pass2_line(struct asmctx *c, char *line, int *sec,
             output_emit_zeros(out, dot, padding) != 0)
             return 1;
         loc[*sec] += padding;
-#if DAS_ENABLE_OPTIMIZER
-        opt_reset(c);
-#endif
         return 0;
     }
     case DAS_TOK_ORG: {
@@ -14893,9 +12509,6 @@ static int pass2_line(struct asmctx *c, char *line, int *sec,
             output_emit_zeros(out, dot, padding) != 0)
             return 1;
         loc[*sec] = target;
-#if DAS_ENABLE_OPTIMIZER
-        opt_reset(c);
-#endif
         return 0;
     }
     case DAS_TOK_NO_WORDS:
@@ -14926,23 +12539,9 @@ static int pass2_line(struct asmctx *c, char *line, int *sec,
         return 1;
     }
     off = loc[*sec];
-#if DAS_ENABLE_OPTIMIZER
-    opt_record_prev(c, &parsed);
-#endif
     if (pass2_stmt(c, *sec, off, &parsed,
             (unsigned int)nwords, out) != 0)
         return 1;
-#if DAS_ENABLE_OPTIMIZER
-    if (nwords == 1) {
-        int forwarded;
-
-        forwarded = opt_store_forward_emitted(c, &parsed, out,
-            sec_base(c, *sec) + off);
-        if (forwarded < 0)
-            return 1;
-    }
-    opt_record_store_word(c, &parsed, out, sec_base(c, *sec) + off);
-#endif
     loc[*sec] += (unsigned int)nwords;
     return 0;
 }
@@ -14982,32 +12581,6 @@ static int pass2_ir(struct asmctx *c, int *sec, unsigned int loc[4],
                 "das: malformed private DASIR1 phase record\n"));
             return 1;
         }
-        if (type == DAS_IR_RESET) {
-            /* Pass 1 has already counted any deferred branch word.  A phase
-             * barrier ends adjacency, so emit that word before clearing the
-             * optimizer state. */
-            if (pass2_emit_pending_jump_jrst(c, sec, loc, out) != 0 ||
-                pass2_emit_pending_jrst(c, sec, loc, out) != 0)
-                return 1;
-            opt_reset(c);
-            continue;
-        }
-        if (type == DAS_IR_GUARD) {
-#if DAS_ENABLE_OPTIMIZER
-            c->opt_skip_next |= DAS_OPT_GUARD_NEXT;
-#endif
-            continue;
-        }
-#if DAS_ENABLE_OPTIMIZER
-        if (type == DAS_IR_LAYOUT_LINE) {
-            if (pass2_emit_pending_jump_jrst(c, sec, loc, out) != 0 ||
-                pass2_emit_pending_jrst(c, sec, loc, out) != 0)
-                return 1;
-            opt_reset(c);
-            c->opt_skip_next |= DAS_OPT_GUARD_NEXT;
-            type = DAS_IR_LINE;
-        }
-#endif
         if (type != DAS_IR_LINE) {
             fprintf(stderr, DAS_DIAG("das: bad ir\n",
                 "das: invalid private DASIR1 phase record\n"));
@@ -15016,10 +12589,6 @@ static int pass2_ir(struct asmctx *c, int *sec, unsigned int loc[4],
         if (pass2_line(c, line, sec, loc, out) != 0)
             return 1;
     }
-    if (pass2_emit_pending_jump_jrst(c, sec, loc, out) != 0)
-        return 1;
-    if (pass2_emit_pending_jrst(c, sec, loc, out) != 0)
-        return 1;
     return 0;
 }
 #endif /* native stage */
@@ -15045,11 +12614,7 @@ static int phase_read_line_record(struct host_word_input *in,
     (*remaining)--;
     *type = (unsigned int)((header >> DAS_IR_TYPE_SHIFT) &
         DAS_IR_TYPE_MASK);
-    if (*type != DAS_IR_LINE
-#if DAS_ENABLE_OPTIMIZER
-            && *type != DAS_IR_LAYOUT_LINE
-#endif
-            ) {
+    if (*type != DAS_IR_LINE) {
         line[0] = 0;
         return 0;
     }
@@ -15099,32 +12664,6 @@ static int pass2_phase_stream(struct asmctx *c, struct host_word_input *in,
                 "das2: malformed private DASIR3 line stream\n"));
             return 1;
         }
-        if (type == DAS_IR_RESET) {
-            /* Pass 1 has already counted any deferred branch word.  A phase
-             * barrier ends adjacency, so emit that word before clearing the
-             * optimizer state. */
-            if (pass2_emit_pending_jump_jrst(c, sec, loc, out) != 0 ||
-                pass2_emit_pending_jrst(c, sec, loc, out) != 0)
-                return 1;
-            opt_reset(c);
-            continue;
-        }
-        if (type == DAS_IR_GUARD) {
-#if DAS_ENABLE_OPTIMIZER
-            c->opt_skip_next |= DAS_OPT_GUARD_NEXT;
-#endif
-            continue;
-        }
-#if DAS_ENABLE_OPTIMIZER
-        if (type == DAS_IR_LAYOUT_LINE) {
-            if (pass2_emit_pending_jump_jrst(c, sec, loc, out) != 0 ||
-                pass2_emit_pending_jrst(c, sec, loc, out) != 0)
-                return 1;
-            opt_reset(c);
-            c->opt_skip_next |= DAS_OPT_GUARD_NEXT;
-            type = DAS_IR_LINE;
-        }
-#endif
         if (type != DAS_IR_LINE) {
             fprintf(stderr, DAS_DIAG("das2: bad ir\n",
                 "das2: invalid private DASIR3 line record\n"));
@@ -15133,10 +12672,6 @@ static int pass2_phase_stream(struct asmctx *c, struct host_word_input *in,
         if (pass2_line(c, line, sec, loc, out) != 0)
             return 1;
     }
-    if (pass2_emit_pending_jump_jrst(c, sec, loc, out) != 0)
-        return 1;
-    if (pass2_emit_pending_jrst(c, sec, loc, out) != 0)
-        return 1;
     return 0;
 }
 #endif
@@ -15161,7 +12696,7 @@ static void native_check_output_size_v1(struct asmctx *c)
     if (!c->object_mode &&
         (text_total(c) + data > EXEC_DXR_MAX_IMAGE_WORDS ||
          bss > EXEC_DXR_MAX_BSS_WORDS ||
-         text_total(c) + data + bss + EXEC_DXR_STACK_WORDS > 040000U))
+         text_total(c) + data + bss + EXEC_DXR_MAX_STACK_WORDS > 040000U))
         die("output exceeds native DXR process limit");
 }
 #endif /* native stage */
@@ -15200,13 +12735,9 @@ static int assemble_phase1_stream(const char *infile, const char *outfile,
     sec = DAS_SEC_TEXT;
     c->pass1_active = 1;
     memset(&cond, 0, sizeof(cond));
-    opt_reset(c);
+
     rc = pass1_file(c, infile, &sec, 0, input_format, &cond,
         0U, 0, 0U, 0);
-#if DAS_ENABLE_OPTIMIZER
-    if (rc == 0)
-        rc = pass1_replay_indexed_xct(c);
-#endif
     if (rc != 0 || resolve_forward_assignments(c)) {
         store_close(c);
         return 1;
@@ -15324,16 +12855,6 @@ static int assemble_phase2_stream(FILE *f, const char *outfile)
             store_close(c);
             return 1;
         }
-#if DAS_ENABLE_OPTIMIZER
-        /* Object-mode peepholes need relocation-aware record rewrites;
-         * never silently use the DXR bitmap optimizer on DOBJ output. */
-        if (das_optimize) {
-            fprintf(stderr, DAS_DIAG("das2: obj optimizer\n",
-                "das2: DOBJ relocation-aware optimization is unfinished\n"));
-            store_close(c);
-            return 1;
-        }
-#endif
     }
 #endif
     image_words = text_total(c) + c->loc[DAS_SEC_DATA];
@@ -15374,7 +12895,7 @@ static int assemble_phase2_stream(FILE *f, const char *outfile)
     {
 #endif
         rc = output_begin(&output, o, c->entry, image_words,
-            c->loc[DAS_SEC_BSS], relmap, reloc_words);
+            c->loc[DAS_SEC_BSS], text_total(c), relmap, reloc_words);
 #ifdef DAS_NATIVE
         if (rc == 0)
             rc = output_begin_reloc_spill(&output, &c->relmap_spill);
@@ -15394,7 +12915,7 @@ static int assemble_phase2_stream(FILE *f, const char *outfile)
     pass2_sec = DAS_SEC_TEXT;
     c->set_serial = 0U;
     c->source_serial = 0U;
-    opt_reset(c);
+
     rc = pass2_phase_stream(c, &input, line_words, &pass2_sec,
         emit_loc, &output);
     if (rc == 0 &&
@@ -15529,7 +13050,7 @@ DAS_STAGE_ENTRY int das_layout_entry_v1(void *arg)
 
     c->pass1_active = 1;
     memset(&cond, 0, sizeof(cond));
-    opt_reset(c);
+
 #ifdef DAS_NATIVE_STAGE
     return das_expansion_v1(c, job->infile, &sec, job->input_format, &cond);
 #else
@@ -15609,7 +13130,7 @@ DAS_STAGE_ENTRY int das_prepare_entry_v1(void *arg)
         rc = output_begin_object(&job->output, o, c, image_words);
     else {
         rc = output_begin(&job->output, o, c->entry, image_words,
-                          c->loc[DAS_SEC_BSS], 0, reloc_words);
+                          c->loc[DAS_SEC_BSS], text_total(c), 0, reloc_words);
         if (rc == 0)
             rc = output_begin_reloc_spill(&job->output, &c->relmap_spill);
     }
@@ -15637,7 +13158,7 @@ DAS_STAGE_ENTRY int das_emit_entry_v1(void *arg)
     pass2_sec = DAS_SEC_TEXT;
     c->set_serial = 0U;
     c->source_serial = 0U;
-    opt_reset(c);
+
     rc = pass2_ir(c, &pass2_sec, job->emit_loc, &job->output);
     return rc;
 }
@@ -15894,11 +13415,8 @@ static int assemble_file(const char *infile, const char *outfile,
     sec = DAS_SEC_TEXT;
     c->pass1_active = 1;
     memset(&cond, 0, sizeof(cond));
-    opt_reset(c);
+
     if (pass1_file(c, infile, &sec, 0, input_format, &cond, 0U, 0, 0U, 0)
-#if DAS_ENABLE_OPTIMIZER
-        || pass1_replay_indexed_xct(c)
-#endif
         || resolve_forward_assignments(c)) {
         store_close(c);
         return 1;
@@ -15981,7 +13499,7 @@ static int assemble_file(const char *infile, const char *outfile,
         rc = output_begin_object(&output, o, c, image_words);
     else {
         rc = output_begin(&output, o, c->entry, image_words,
-                          c->loc[DAS_SEC_BSS], relmap, reloc_words);
+                          c->loc[DAS_SEC_BSS], text_total(c), relmap, reloc_words);
 #ifdef DAS_NATIVE
         if (rc == 0)
             rc = output_begin_reloc_spill(&output, &c->relmap_spill);
@@ -16002,7 +13520,7 @@ static int assemble_file(const char *infile, const char *outfile,
     memset(&cond, 0, sizeof(cond));
     c->set_serial = 0U;
     c->source_serial = 0U;
-    opt_reset(c);
+
     rc = pass2_ir(c, &pass2_sec, emit_loc, &output);
     if (rc == 0)
         rc = fill_literals(c, &output);
@@ -16076,7 +13594,7 @@ static int assemble_file(const char *infile, const char *outfile,
 static void usage(void)
 {
     fprintf(stderr,
-        "usage: das [-C] [-B|-K] [-A|-S] [-F] [-P] [-M] [-L out.labels] [-T dir] "
+        "usage: das [-C] [-B|-K] [-A|-S] [-P] [-M] [-L out.labels] [-T dir] "
         "-O output in.s\n");
 }
 #endif
@@ -16280,7 +13798,7 @@ static int das_main_text(int argc, char **argv)
             das_strict_base = 1;
             das_kernel_mode = 1;
         } else if (compat_legacy && strcmp(argv[i], "-O") == 0) {
-            das_optimize = 1;
+            /* Obsolete option: accepted for existing build scripts. */
         } else if (compat_legacy && strcmp(argv[i], "-a") == 0) {
             input_format = DAS_INPUT_ASCII;
         } else if (compat_legacy && strcmp(argv[i], "-s") == 0) {
@@ -16307,7 +13825,7 @@ static int das_main_text(int argc, char **argv)
             das_strict_base = 1;
             das_kernel_mode = 1;
         } else if (strcmp(argv[i], "-F") == 0) {
-            das_optimize = 1;
+            /* Obsolete option: accepted for existing build scripts. */
         } else if (strcmp(argv[i], "-A") == 0) {
             input_format = DAS_INPUT_ASCII;
         } else if (strcmp(argv[i], "-S") == 0) {
@@ -16467,7 +13985,7 @@ static int das_phase2_exec(const das_word_t *output_record)
     for (i = 0U; i < words; ++i)
         block[used++] = output_record[i];
     launch = (struct sys_exec_v1 *)block;
-    launch->version_words = SYS_RUN_HEADER(SYS_EXEC_VERSION_1, used);
+    launch->version_words = SYS_RUN_HEADER(SYS_EXEC_VERSION_2, used);
     launch->argc = 3UL;
     launch->envc = 0UL;
     return dsys_exec(launch) < 0 ? 126 : 1;
@@ -16569,9 +14087,7 @@ int das_native_main(int argc, kword_t **argv)
             das_strict_base = 1;
             das_kernel_mode = 1;
         } else if (strcmp(argtext, "-F") == 0) {
-#if DAS_ENABLE_OPTIMIZER
-            das_optimize = 1;
-#endif
+            /* Obsolete compatibility option. */
         } else if (strcmp(argtext, "-C") == 0) {
             das_object_mode = 1;
         } else if (strcmp(argtext, "-S") == 0) {
