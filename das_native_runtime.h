@@ -16,14 +16,14 @@
  * Prefix libc-like names to keep the host test ABI independent of libc. */
 #ifdef DAS_NATIVE_STAGE
 #define DAS_RESIDENT_FN
-#define fclose das_res_fclose_v1
-#define fopen das_res_fopen_v1
-#define fseek das_res_fseek_v1
-#define remove das_res_remove_v1
-#define strchr das_res_strchr_v1
-#define strcmp das_res_strcmp_v1
-#define strlen das_res_strlen_v1
-#define strrchr das_res_strrchr_v1
+#define fclose das_res_fclose
+#define fopen das_res_fopen
+#define fseek das_res_fseek
+#define remove das_res_remove
+#define strchr das_res_strchr
+#define strcmp das_res_strcmp
+#define strlen das_res_strlen
+#define strrchr das_res_strrchr
 #else
 #define DAS_RESIDENT_FN static
 #endif

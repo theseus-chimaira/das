@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build a DOVL01/DOVL02 bundle and its trusted resident manifest assembly.
+"""Build a DOVL bundle and its trusted resident manifest assembly.
 
 Link the resident image first with an equally sized placeholder manifest.
 Link every overlay at the exported window address against the resident
@@ -15,8 +15,7 @@ import subprocess
 
 MASK = (1 << 36) - 1
 HALF = (1 << 18) - 1
-MAGIC = 0o445766542021
-STREAM_MAGIC = 0o445766542022
+MAGIC = 0o445766540000
 DXR = 0o447062
 HEADER = 4
 RECORD = 4
@@ -57,7 +56,7 @@ def read_map(path):
     return result
 
 
-def write_manifest(path, values, symbol="das_overlay_manifest_v1"):
+def write_manifest(path, values, symbol="das_overlay_manifest"):
     path.write_text(
         f"\t.data\n\t.globl {symbol}\n{symbol}:\n" +
         "".join(f"\t.word 0o{v:012o}\n" for v in values),
@@ -65,7 +64,7 @@ def write_manifest(path, values, symbol="das_overlay_manifest_v1"):
 
 
 def resident_layout(image, symbols, capacity, count, max_user_words,
-                    dynamic=False, symbol="das_overlay_manifest_v1"):
+                    dynamic=False, symbol="das_overlay_manifest"):
     """Verify a static BSS window or a reserved-at-startup BRK window."""
     v = words(image)
     if len(v) < 4 or v[0] >> 18 != DXR:
@@ -81,13 +80,13 @@ def resident_layout(image, symbols, capacity, count, max_user_words,
     if not 0 <= manifest <= n - HEADER - count * RECORD:
         raise ValueError("manifest outside resident image")
     rounded = (0o20 + n + bss + (v[2] & HALF) + 1023) & ~1023
-    base = rounded if dynamic else symbols["das_overlay_window_v1"]
+    base = rounded if dynamic else symbols["das_overlay_window"]
     if not 0 < capacity <= 0o40000 - base:
         raise ValueError("overlay window exceeds logical limit")
     if not dynamic and not 0o20 + n <= base <= 0o20 + n + bss - capacity:
         raise ValueError("window outside resident BSS")
     for name, addr in symbols.items():
-        if (dynamic or name != "das_overlay_window_v1") and base <= addr < base + capacity:
+        if (dynamic or name != "das_overlay_window") and base <= addr < base + capacity:
             raise ValueError("resident symbol overlaps window: " + name)
     # Dynamic code is above the complete initial extent, including
     # the fixed EXEC stack. The caller must reserve it before heap use.
@@ -112,7 +111,7 @@ def live_tail_limits(args, count, capacity):
 
 def stream_order(args, count):
     if args.stream_order is None:
-        return None
+        return list(range(count))
     order = [int(x) for x in args.stream_order.split(",")]
     if sorted(order) != list(range(count)):
         raise ValueError("stream order must be a permutation of overlay IDs")
@@ -125,7 +124,7 @@ def verify(args):
     if old_map != new_map:
         raise ValueError("resident symbols moved after manifest replacement")
     bundle = words(args.verify_bundle)
-    if len(bundle) < HEADER or bundle[0] not in (MAGIC, STREAM_MAGIC):
+    if len(bundle) < HEADER or bundle[0] != MAGIC:
         raise ValueError("invalid bundle")
     count, total = bundle[3] >> 18, bundle[3] & HALF
     capacity = bundle[2] & HALF
@@ -137,14 +136,12 @@ def verify(args):
         raise ValueError("invalid bundle directory")
     limits = live_tail_limits(args, count, capacity)
     order = stream_order(args, count)
-    if (order is not None) != (bundle[0] == STREAM_MAGIC):
-        raise ValueError("bundle version does not match stream order")
     directory = [None] * count
-    pos = HEADER if order is not None else end
-    for idx in order if order is not None else range(count):
-        rec = pos if order is not None else HEADER + idx * RECORD
+    pos = HEADER
+    for idx in order:
+        rec = pos
         off, size, entry, check = bundle[rec:rec+RECORD]
-        expected = pos + RECORD if order is not None else pos
+        expected = pos + RECORD
         if (off != expected or not 0 < size <= limits.get(idx, capacity) or
                 entry >= size or off + size > total or
                 checksum(bundle[off:off+size]) != check):
@@ -167,7 +164,7 @@ def verify(args):
             new[start:start+end] != manifest or
             old[:start] != new[:start] or old[start+end:] != new[start+end:]):
         raise ValueError("resident relink changed more than manifest words")
-    name = "DOVL02" if order is not None else "DOVL01"
+    name = "DOVL"
     print(f"{name} resident verified: rounded user extent {rounded} words")
 
 
@@ -186,7 +183,7 @@ def build(args):
     entries = []
 
     for idx, obj in enumerate(args.objects):
-        target = args.out / f"overlay-{idx}-v1.dxr"
+        target = args.out / f"overlay-{idx}.dxr"
         # Link from the object, rather than trusting a DXR whose original
         # link base is not encoded in its header.
         subprocess.run([str(args.dlink), "-b", f"{base:o}", "-A",
@@ -210,15 +207,13 @@ def build(args):
         entries.append(entry)
     directory = [None] * count
     images = []
-    offset = HEADER if order is not None else HEADER + count * RECORD
-    for idx in order if order is not None else range(count):
+    offset = HEADER
+    for idx in order:
         image = payloads[idx]
-        if order is not None:
-            offset += RECORD
+        offset += RECORD
         rec = [offset, len(image), entries[idx], checksum(image)]
         directory[idx] = rec
-        if order is not None:
-            images += rec
+        images += rec
         images += image
         offset += len(image)
     directory = [v for rec in directory for v in rec]
@@ -227,12 +222,12 @@ def build(args):
     digest = hashlib.sha256(args.resident_map.read_bytes() +
                             pack(directory + images)).digest()
     identity = int.from_bytes(digest[:5], "big") & MASK
-    manifest = [STREAM_MAGIC if order is not None else MAGIC, identity, (base << 18) | cap,
+    manifest = [MAGIC, identity, (base << 18) | cap,
                 (count << 18) | offset] + directory
-    name = "DOVL02" if order is not None else "DOVL01"
+    name = "DOVL"
     (args.out / name).write_bytes(pack(
-        (manifest[:HEADER] if order is not None else manifest) + images))
-    write_manifest(args.out / "manifest-v1.s", manifest, args.manifest_symbol)
+        manifest[:HEADER] + images))
+    write_manifest(args.out / "manifest.s", manifest, args.manifest_symbol)
     print(f"{name}: base={base:06o} capacity={cap} "
           f"overlays={count} file_words={offset} identity={identity:012o}")
 
@@ -249,9 +244,9 @@ def main():
     p.add_argument("--capacity", type=int)
     p.add_argument("--dynamic-window", action="store_true",
                    help="fixed base at initial rounded EXEC BRK, reserved by caller")
-    p.add_argument("--manifest-symbol", default="das_overlay_manifest_v1")
+    p.add_argument("--manifest-symbol", default="das_overlay_manifest")
     p.add_argument("--stream-order",
-                   help="DOVL02 physical payload order as comma-separated logical IDs")
+                   help="DOVL physical payload order as comma-separated logical IDs")
     p.add_argument("--live-tail", action="append", default=[], metavar="INDEX:WORDS",
                    help="reserve a live tail for this overlay and verify its payload bound")
     p.add_argument("--max-user-words", type=int, default=16384)
