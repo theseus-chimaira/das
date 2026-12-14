@@ -7,21 +7,29 @@ records use bounded resident state with scratch-file backing.
 
 ## Build and installation
 
-A host build requires a C compiler, make and the DAIMOS SIXMD validator.
+A host build requires a C compiler and GNU make.
 Use a matched toolchain in PDP10_PREFIX:
 
 ```sh
-make PDP10_PREFIX="$PDP10_PREFIX"
-make install PDP10_PREFIX="$PDP10_PREFIX"
+make
+make install
 ```
 
 The host programs are das, das2 (private DXR second phase), dxrcheck,
 dxrconvert, s6filter and s6text.
-Without an explicit PDP10_PREFIX make uses PREFIX (default /usr/local).
+PDP10_PREFIX is taken from the environment or defaults to PREFIX
+(/usr/local). Installation never builds executables. Use sudo make
+install PDP10_PREFIX="$PDP10_PREFIX" only if the destination requires it.
 The Unix command manual is installed in share/man/man1/das.1
 (relative to the prefix); read it with `man das` or `man -l das.1`.
 DAS.SIXMD is installed separately for DAIMOS image construction.
 Both destinations support DESTDIR, MANDIR and MANUALDIR as appropriate.
+After editing either manual, validate it directly:
+
+```sh
+"$PDP10_PREFIX/bin/sixmd-check" DAS.SIXMD DAS
+mandoc -Tlint das.1
+```
 
 The native build requires current KCC, DLINK and DAIMOS headers:
 
@@ -89,4 +97,4 @@ not in the production assembler source tree.
 
 ## License
 
-MIT; see [LICENCE](LICENCE).
+MIT; see [LICENSE](LICENSE).

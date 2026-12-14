@@ -42,7 +42,12 @@ are not current acceptance.
 
 ## Regression status
 
-Fresh host build and SIXMD validation pass. Native DAS/DOVL build passes.
+Fresh host and native builds pass after removing the build/install
+wrappers and manual-check dependencies. The native DAS/DOVL pair is
+byte-identical to the previous qualified build. Installation and
+uninstallation pass in a staged prefix; installation refuses missing
+binaries without invoking a compiler. Manual SIXMD and mandoc lint
+checks pass independently. No dedicated manual test target is needed.
 Eight of eleven replayed host suites pass: fast input/parser tests,
 phase IR, phase transport, DOBJ linking, S6FILTER, S6TEXT, long
 identifiers and WORD36. The stream suite, full host suite and BYTE

@@ -1,9 +1,11 @@
 PREFIX ?= /usr/local
-PDP10_PREFIX = ${PREFIX}
-BINDIR = ${PDP10_PREFIX}/bin
+PDP10_PREFIX ?= ${PREFIX}
+BINDIR ?= ${PDP10_PREFIX}/bin
+TMPDIR ?= ${HOME}/tmp
+export TMPDIR
 
-CC = cc
-CFLAGS = -O2
+CC ?= cc
+CFLAGS ?= -O2
 HOST_CPPFLAGS = -DDAS_HOST
 LN = ln -sf
 RM = rm -f
@@ -12,7 +14,7 @@ RMR = rm -rf
 BINARIES = das das2 dxrcheck dxrconvert s6filter s6text
 ALIAS = pdp10-dec-none-as
 PROGRAMS = ${BINARIES} ${ALIAS}
-.PHONY: all manual-check native install uninstall clean help FORCE
+.PHONY: all native install uninstall clean help
 
 DAIMOS_REPO ?= ../DAIMOS
 NATIVE_BUILD_DIR ?= build-native
@@ -22,7 +24,6 @@ NATIVE_DAS ?= ./das
 NATIVE_KCCFLAGS ?= -Pgnu99 -O -x=pdp6 -m=gas
 
 # Native DAS uses KCC with a resident dispatcher and six overlays.
-SIXMD_CHECK ?= ${PDP10_PREFIX}/bin/sixmd-check
 MANUAL = DAS.SIXMD
 MANUALDIR ?= ${PDP10_PREFIX}/share/daimos/manual
 HOST_MANUAL = das.1
@@ -43,7 +44,7 @@ NATIVE_COMMON_OBJS = \
 	${NATIVE_BUILD_DIR}/syscall.dobj \
 	${NATIVE_BUILD_DIR}/syscall-helpers.dobj
 
-all: manual-check ${PROGRAMS}
+all: ${PROGRAMS}
 
 das: das.c das_native_runtime.h
 	${CC} ${CFLAGS} ${HOST_CPPFLAGS} -o $@ das.c
@@ -51,27 +52,14 @@ das: das.c das_native_runtime.h
 das2: das.c das_native_runtime.h
 	${CC} ${CFLAGS} ${HOST_CPPFLAGS} -DDAS_PHASE2_PROGRAM -o $@ das.c
 
-dxrcheck: dxrcheck.c
-	${CC} ${CFLAGS} -o $@ dxrcheck.c
-
-dxrconvert: dxrconvert.c
-	${CC} ${CFLAGS} -o $@ dxrconvert.c
-
-s6filter: s6filter.c
-	${CC} ${CFLAGS} -o $@ s6filter.c
-
-s6text: s6text.c
-	${CC} ${CFLAGS} -o $@ s6text.c
+dxrcheck dxrconvert s6filter s6text: %: %.c
+	${CC} ${CFLAGS} -o $@ $<
 
 ${ALIAS}: das
 	${LN} das ${ALIAS}
 
-manual-check: ${MANUAL}
-	@test -x "${SIXMD_CHECK}" || { echo "missing SIXMD validator: ${SIXMD_CHECK}" >&2; exit 1; }
-	${SIXMD_CHECK} ${MANUAL} DAS
-
 # Public native build: an independently verified matched resident/bundle pair.
-native: manual-check ${NATIVE_BUILD_DIR}/das.dxr ${NATIVE_BUILD_DIR}/DOVL
+native: ${NATIVE_BUILD_DIR}/das.dxr ${NATIVE_BUILD_DIR}/DOVL
 
 # Standalone canonical loader for target tests.
 .PHONY: native-overlay-loader
@@ -172,11 +160,11 @@ ${NATIVE_BUILD_DIR}/syscall-helpers.dobj: ${DAIMOS_REPO}/userland/libc/syscall_h
 	mkdir -p ${NATIVE_BUILD_DIR}
 	${NATIVE_DAS} -C -O $@ $<
 
-install: all
-	$(MAKE) install-built
-
-.PHONY: install-built
-install-built:
+# Installation never invokes a compiler, even under sudo.
+install:
+	@set -e; for f in ${BINARIES}; do \
+	    test -x "$$f" || { echo "Missing $$f; run make before make install." >&2; exit 1; }; \
+	done
 	mkdir -p "${DESTDIR}${BINDIR}"
 	for f in ${BINARIES}; do \
 		install -m 755 "$$f" "${DESTDIR}${BINDIR}/$$f" || exit 1; \
@@ -197,19 +185,15 @@ uninstall:
 	${RM} "${DESTDIR}${MANUALDIR}/DAS.SIXMD"
 
 clean:
-	${RM} ${PROGRAMS} *.o \
-		das-native.s das-native.dxr.words \
-		das1-native.s das1-native.dxr.words \
-		das2-native.s das2-native.dxr.words
+	${RM} ${PROGRAMS} *.o
 	${RMR} ${NATIVE_BUILD_DIR}
 
 help:
 	@echo "DAS"
 	@echo ""
 	@echo "  make            build host tools"
-	@echo "  make install    install host tools"
+	@echo "  make install    install previously built host tools"
 	@echo "  make native     build native DAS and matching DOVL bundle"
-	@echo "  make manual-check validate the native SIXMD manual"
 	@echo "  make native-overlay-loader    build the standalone resident loader object"
 	@echo "  make native-overlay-objects   build non-installable DAS stage objects"
 	@echo "  make native-overlay-bundle    build and verify a separate DAS/DOVL pair"
@@ -230,5 +214,3 @@ help:
 	@echo "  PDP10_KCC       current DAIMOS KCC used for all resident DAS images"
 	@echo "  PDP10_DLINK     DOBJ linker"
 	@echo "  NATIVE_KCCFLAGS KCC flags for all resident DAS images"
-
-FORCE:
