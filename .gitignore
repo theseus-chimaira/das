@@ -8,9 +8,9 @@ s6filter
 
 das2
 
-build-native-v1/
+build-native/
 
-# Additional generated build/test output (v1)
+# Additional generated build/test output
 /das-native.s
 /das-native.dxr.words
 /das1-native.s

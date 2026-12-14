@@ -13951,7 +13951,7 @@ static const kword_t das_phase2_exec_option[] = {
 };
 
 #define DAS_PHASE2_EXEC_WORDS \
-    (SYS_EXEC_V1_FIXED_WORDS + 6U + 2U + 2U + DAS_NATIVE_PATH_WORDS)
+    (SYS_EXEC_FIXED_WORDS + 6U + 2U + 2U + DAS_NATIVE_PATH_WORDS)
 
 static int das_phase2_exec(const das_word_t *output_record)
 {
@@ -13971,7 +13971,7 @@ static int das_phase2_exec(const das_word_t *output_record)
     if (words > DAS_NATIVE_PATH_WORDS)
         return 126;
 
-    used = SYS_EXEC_V1_FIXED_WORDS;
+    used = SYS_EXEC_FIXED_WORDS;
     for (i = 0U; i < sizeof(das_phase2_exec_path) /
             sizeof(das_phase2_exec_path[0]); ++i)
         block[used++] = das_phase2_exec_path[i];
@@ -13984,7 +13984,7 @@ static int das_phase2_exec(const das_word_t *output_record)
     for (i = 0U; i < words; ++i)
         block[used++] = output_record[i];
     launch = (struct sys_exec_args *)block;
-    launch->version_words = SYS_RUN_HEADER(SYS_EXEC_VERSION_2, used);
+    launch->version_words = SYS_RUN_HEADER(SYS_EXEC_VERSION, used);
     launch->argc = 3UL;
     launch->envc = 0UL;
     return dsys_exec(launch) < 0 ? 126 : 1;

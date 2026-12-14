@@ -1,135 +1,87 @@
-# DAIMOS DAS
+# DAS
 
-DAS is the assembler used by the DAIMOS PDP-6/PDP-10 toolchain. It accepts a
-GAS-like assembly language and produces directly loadable DAIMOS DXR images or
-DOBJ relocatable objects for "DLINK".
+DAS is the memory-conscious PDP-6/PDP-10 assembler for DAIMOS. It accepts
+GAS-style assembly and emits directly loadable DXR images or relocatable
+DOBJ objects for DLINK. Symbols, literals, expanded source and intermediate
+records use bounded resident state with scratch-file backing.
 
-Memory consumption is a primary design constraint. Symbols, literals, expanded
-source, and intermediate records use bounded resident caches with scratch-file
-backing. Native DAS uses one process and one overlay window; the host DXR
-assembler retains two sequential phases.
+## Build and installation
 
-## Programs
-
-- "DAS" - public assembler command.
-- "DAS2" - private host second-phase program.
-- "PDP10-DEC-NONE-AS" - compatibility name for "DAS".
-- "DXRCHECK" - validates and inspects DXR files.
-- "DXRCONVERT" - converts DXR images to simulator deposits and paper-tape forms.
-- "S6FILTER" - converts text to DAIMOS S6REC/SIXBIT records.
-- "S6TEXT" - encodes, decodes, and validates S6REC text.
-
-## Building
+A host build requires a C compiler, make and the DAIMOS SIXMD validator.
+Use a matched toolchain in PDP10_PREFIX:
 
 ```sh
-make
+make PDP10_PREFIX="$PDP10_PREFIX"
+make install PDP10_PREFIX="$PDP10_PREFIX"
 ```
 
-Installation uses "PDP10_PREFIX" when it is set, otherwise "PREFIX":
+The host programs are das, das2 (private DXR second phase), dxrcheck,
+dxrconvert, s6filter and s6text.
+Without an explicit PDP10_PREFIX make uses PREFIX (default /usr/local).
+
+The native build requires current KCC, DLINK and DAIMOS headers:
 
 ```sh
-make install PDP10_PREFIX=/path/to/pdp10-prefix
+make native PDP10_PREFIX="$PDP10_PREFIX" DAIMOS_REPO=../DAIMOS
 ```
 
-The DAIMOS-resident image and matching overlay bundle are built from
-this repository and consumed externally by the DAIMOS boot build:
+It publishes build-native/das.dxr and build-native/DOVL only after the
+14336-word rounded user-extent gate and exact manifest relink check pass.
+Install the matching pair through the DAIMOS boot-image build:
+
+- /OPTION/BASE/EXEC/DAS
+- /OPTION/BASE/LIBEXEC/DAS/DOVL
+
+## Usage
 
 ```sh
-make native PDP10_PREFIX=/path/to/pdp10-prefix DAIMOS_REPO=/path/to/DAIMOS
+das -B -O example.dxr example.s
+das -C -O example.dobj example.s
+das -A -C -O example.dobj example.a7
 ```
 
-The native build publishes `das.dxr` and `DOVL02` only after a strict
-14336-word user-extent check and exact manifest relink verification.
-Native V19 requires KCC with the dynamic-frame aggregate-return ABI
-correction (2026-12-06). KCC compiles the resident dispatcher and six overlays. DOVL02 stores
-main overlays in execution order with inline checked records. DLINK links
-them against the current DAIMOS ABI. Install the matching pair:
+The last form selects packed ASCII7 input on DAIMOS; on the host -A
+selects ordinary ASCII. Native input defaults to S6REC; the host detects
+ASCII/S6REC automatically. -S forces S6REC.
 
-- `/OPTION/BASE/EXEC/DAS`
-- `/OPTION/BASE/LIBEXEC/DAS/DOVL02`
+-B selects the historical DAIMOS integer instruction profile, not a
+complete hardware ISA validator; -K also permits the required privileged
+I/O instructions. -O selects output. DAS does not rewrite or remove
+source instructions. Host-only -P pipes DXR
+phases (not DOBJ), -M reports memory use, and -L writes a label map.
 
-The obsolete native DAS1/DAS2 launch chain and oversized monolithic
-reference have been removed from the current source tree. Historical
-implementations remain recoverable from Git history. Host DAS2 remains
-the separate host second-phase program.
+-T selects a scratch directory, then DAS_SCRATCH is consulted.
+Native DAS defaults to /SCRATCH and refuses preexisting work names.
+The host retains its normal temporary-file policy.
 
-Native scratch selection is `-T directory`, exported `DAS_SCRATCH`,
-then `/SCRATCH`. Work names include the process number and kind.
-Host explicit scratch selection is supported; the default host
-temporary-file policy is unchanged.
+Ordinary data expressions default to decimal; instruction effective
+addresses, bracket literals and .BLOCK counts default to octal. .BLOCK
+counts words; .SPACE counts four storage units per word, rounded up.
+Symbols preserve up to 63 ASCII characters; macro names up to 62.
+Longer names are rejected, not truncated.
 
-`DAS.SIXMD` is the authoritative command manual. Both builds validate
-it with `sixmd-check`. See `STATUS.md` for measured memory and tests.
+For counted KA10 hardware read-in, dxrconvert supports
+`--ka10-readin -b 060 loader.dxr loader.pt`. The output is IOWD,
+relocated initialized words and final JRST, without software RIM checksum.
+See the manual for restrictions.
 
-## Assembler usage
+## Architecture and documentation
 
-The canonical public interface is:
+Host DXR uses matched DAS/DAS2 binaries with private DASCTX transport;
+native DAS uses one process, six overlays and one fixed window. DASLIN
+is the expanded-source stream. The native installation requires only
+the matched DAS image and DOVL bundle.
 
-"""TEXT
-das [-C] [-B OR -K] [-A OR -S] [-M] [-L OUT.LABELS] -O OUTPUT INPUT
-"""
+- [DAS.SIXMD](DAS.SIXMD): authoritative command, syntax and format manual.
+- [STATUS.md](STATUS.md): current implementation and qualification state.
+- [TODO.md](TODO.md): remaining work and acceptance requirements.
+- Engineering design, measurements and historical comparisons:
+  pdp10-doc/TOOLS/DAS-IMPLEMENTATION.MD and
+  pdp10-doc/TOOLCHAIN/DAS-OVERLAYS.MD.
 
-Important options:
-
-- "-C" emits DOBJ instead of DXR.
-- "-B" selects the historical DAIMOS integer base profile, not an exact
-  Type 166 ISA validator. It excludes floating point and later CPU
-  mnemonics, retains KA10 JFFO, and requires canonical zero-AC IBP/XCT.
-  Explicit early JRST control-bit combinations remain valid. Named
-  instructions in data expressions and literals obey the same profile;
-  numeric data words are not decoded by the instruction check.
-- "-K" enables the corresponding kernel/I/O instruction mode.
-- Source input is detected automatically. Host DAS accepts ordinary ASCII or
-  S6REC source without an input-format option; resident DAS reads the native
-  S6REC filesystem representation.
-- "-A" forces ordinary ASCII source input and "-S" forces S6REC input.  These
-  are compatibility/diagnostic overrides; normal builds should omit both.
-- "-F" is obsolete and accepted as a no-op for compatibility in both builds.
-- "-P" is implemented by the host assembler but is not implemented by the
-  DAIMOS-resident driver.  Resident DAS uses a private file-backed intermediate store within
-  one process; no native EXEC phase chain.
-- "-M" prints assembler memory/work statistics.
-- "-L FILE" writes the label map.
-- "-O FILE" selects the output file.
-
-DAS uses uppercase short options only. "-O FILE" always selects the output
-file.  Neither build rewrites or removes machine instructions. The legacy GCC
-interface also accepts its former optimization switch as a no-op.  Input storage format is not part of the assembly
-language and normally requires no command-line selection.
-
-DOBJ mode is linked by "DLINK" from "PDP10-TOOLS".
-
-## Source language
-
-DAS implements PDP-6/PDP-10 instructions, I/O instructions, generic "UUO"
-syntax, sections, symbols, relocations, literals, includes, conditional
-assembly, bounded GAS-style macros, bounded ".REPT" expansion, and bounded
-GAS-style ".IRP"/".IRPC" iteration.
-
-Integer syntax follows C/GAS conventions: decimal by default, legacy leading
-zero for octal, and explicit "0O", "0X", and "0B" prefixes. "0D" remains
-accepted as an explicit decimal form.
-
-DAS accepts GAS-style "/* ... */" comments without interpreting comment markers
-inside quoted text.
-
-Detailed current implementation state and limitations are in "STATUS.md".
-Remaining planned work is in "TODO.md".
+Tests reside in daimos-testkit and the existing pdp10-testkit suites,
+not in the production assembler source tree.
 
 ## License
 
-DAS is distributed under the MIT license. See "LICENCE".
-
-### KA10 hardware read-in
-
-`dxrconvert --ka10-readin -b 060 loader.dxr loader.pt` emits a single
-counted hardware read-in block: IOWD, relocated initialized words, and
-final JRST to the entry. The count includes JRST; no software RIM header,
-checksum, or interleaved PDP-6 DATAI is emitted. `--no-go` and blocks
-which wrap the physical address space are refused.
-
-Symbol names are significant through 63 ASCII characters, the existing DOBJ
-length-field limit. Longer names are rejected rather than truncated. Macro
-names reserve one internal prefix character (62 user characters). DASIR3
-uses 19-word symbol spill records; use matching DAS/DAS2 binaries. DOBJ and
-DXR formats are unchanged.
+MIT; see [LICENCE](LICENCE).
