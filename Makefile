@@ -25,6 +25,8 @@ NATIVE_KCCFLAGS ?= -Pgnu99 -O -x=pdp6 -m=gas
 SIXMD_CHECK ?= ${PDP10_PREFIX}/bin/sixmd-check
 MANUAL = DAS.SIXMD
 MANUALDIR ?= ${PDP10_PREFIX}/share/daimos/manual
+HOST_MANUAL = das.1
+MANDIR ?= ${PDP10_PREFIX}/share/man
 NATIVE_CPPFLAGS = \
 	-I${DAIMOS_REPO}/system/kernel/boot \
 	-I${DAIMOS_REPO}/system/kernel/core \
@@ -184,11 +186,15 @@ install-built:
 	rm -f "${DESTDIR}${MANUALDIR}/DAS.SIXMD"
 	cp "${MANUAL}" "${DESTDIR}${MANUALDIR}/DAS.SIXMD"
 	chmod 444 "${DESTDIR}${MANUALDIR}/DAS.SIXMD"
+	mkdir -p "${DESTDIR}${MANDIR}/man1"
+	install -m 644 "${HOST_MANUAL}" "${DESTDIR}${MANDIR}/man1/das.1"
 
 uninstall:
 	for f in ${PROGRAMS}; do \
 		${RM} "${DESTDIR}${BINDIR}/$$f"; \
 	done
+	${RM} "${DESTDIR}${MANDIR}/man1/das.1"
+	${RM} "${DESTDIR}${MANUALDIR}/DAS.SIXMD"
 
 clean:
 	${RM} ${PROGRAMS} *.o \
@@ -203,7 +209,7 @@ help:
 	@echo "  make            build host tools"
 	@echo "  make install    install host tools"
 	@echo "  make native     build native DAS and matching DOVL bundle"
-	@echo "  make manual-check validate the authoritative SIXMD manual"
+	@echo "  make manual-check validate the native SIXMD manual"
 	@echo "  make native-overlay-loader    build the standalone resident loader object"
 	@echo "  make native-overlay-objects   build non-installable DAS stage objects"
 	@echo "  make native-overlay-bundle    build and verify a separate DAS/DOVL pair"
@@ -214,11 +220,13 @@ help:
 	@echo "  PREFIX          default /usr/local"
 	@echo "  PDP10_PREFIX    default PREFIX"
 	@echo "  BINDIR          default PDP10_PREFIX/bin"
+	@echo "  MANDIR          default PDP10_PREFIX/share/man"
+	@echo "  MANUALDIR       default PDP10_PREFIX/share/daimos/manual"
 	@echo "  DESTDIR         optional staged-install root"
 	@echo "  CC              C99 compiler command"
 	@echo "  CFLAGS          compiler flags"
 	@echo "  DAIMOS_REPO     current DAIMOS source tree, default ../DAIMOS"
-	@echo "  NATIVE_BUILD_DIR versioned native output directory"
+	@echo "  NATIVE_BUILD_DIR native output directory"
 	@echo "  PDP10_KCC       current DAIMOS KCC used for all resident DAS images"
 	@echo "  PDP10_DLINK     DOBJ linker"
 	@echo "  NATIVE_KCCFLAGS KCC flags for all resident DAS images"

@@ -1,0 +1,226 @@
+.TH DAS 1 "2026-12-14" "DAIMOS" "User Commands"
+.SH NAME
+das \- PDP-6 and PDP-10 cross-assembler
+.SH SYNOPSIS
+.B das
+.RB [ \-C ]
+.RB [ \-B | \-K ]
+.RB [ \-A | \-S ]
+.RB [ \-P ]
+.RB [ \-M ]
+.RB [ \-L
+.IR map ]
+.RB [ \-T
+.IR directory ]
+.BI \-O " output"
+.I source
+.SH DESCRIPTION
+.B das
+assembles PDP-6 and PDP-10 source into directly loadable DXR images
+or relocatable DOBJ objects for DLINK.
+Symbols, literals, macro expansions and intermediate records use
+bounded resident state with scratch-file backing.
+The source language is GAS-style assembly with selected PDP-10
+directives, not general MACRO-10 or MIDAS syntax.
+Input is ordinary ASCII or S6REC; the format is detected automatically
+unless explicitly selected.
+.PP
+DXR assembly uses a matched private second-phase program,
+.BR das2 .
+DOBJ assembly runs in one process.
+Instructions are emitted without rewriting or optimization.
+.SH OPTIONS
+.TP
+.B \-C
+Emit a relocatable DOBJ object instead of a DXR image.
+.TP
+.BI \-O " output"
+Select the required output file.
+.TP
+.B \-B
+Restrict instructions to the historical DAIMOS integer base profile.
+This is not a complete hardware instruction set or execution validator.
+.TP
+.B \-K
+Use the base profile and permit the privileged I/O instructions
+required by DAIMOS kernel and standalone code.
+.TP
+.B \-A
+Force ordinary ASCII input.
+.TP
+.B \-S
+Force S6REC input.
+.TP
+.B \-P
+Pipe the DXR phases rather than use a named phase file.
+Cannot be combined with
+.BR \-C .
+.TP
+.B \-M
+Print memory and work statistics.
+.TP
+.BI \-L " map"
+Write a label map to the specified file.
+.TP
+.BI \-T " directory"
+Use the specified existing writable scratch directory.
+Overrides
+.BR DAS_SCRATCH .
+An invalid directory is an error.
+.SH SOURCE LANGUAGE
+Source is line-oriented.
+Labels may precede instructions and directives.
+Mnemonics and directives are case-insensitive; symbol spelling and
+quoted ASCII data are preserved.
+Semicolons introduce comments; C-style block comments are accepted.
+Comment delimiters within quoted data are not interpreted.
+.PP
+Ordinary data expressions default to decimal.
+Instruction effective addresses, bracket literal expressions and
+.B .BLOCK
+counts default to octal.
+A leading zero selects octal.
+Explicit radix prefixes are 0O, 0X, 0B and 0D for octal, hexadecimal,
+binary and decimal respectively.
+Accumulator and index fields are octal 0 through 17;
+I/O device codes are octal 0 through 774 in increments of four.
+.SS Sections and symbols
+.BR .TEXT ", " .DATA " and " .BSS
+select sections.
+.B .ENTRY
+selects the entry symbol.
+.BR .ORG " and " .ALIGN
+control placement.
+.B .BLOCK
+reserves words;
+.B .SPACE
+reserves storage units, four per word, rounded up.
+.BR .GLOBAL ", " .GLOBL ", " .EXTERN ", " .COMM " and " .LCOMM
+declare symbol visibility or storage.
+.B .EQU
+defines a fixed value;
+.B .SET
+defines an assignable value.
+Forward single-base assignments resolve before output, and SET
+references in literals retain their source-position values.
+Cyclic assignments and references to undefined SET values are errors.
+.SS Instructions and data
+Effective addresses permit indirect and indexed forms and bracket
+literals.
+The base profile also checks named instructions in data expressions
+and literals, but does not decode arbitrary numeric words.
+.PP
+.nf
+MOVE 1,VALUE(2)
+MOVE 1,@VALUE
+MOVE 1,[123]
+VALUE: .WORD 16
+PAIR:  .WORD 1,,2
+NAME:  .SIXBIT /DAS/
+TEXT:  .ASCIZ /HELLO/
+PTR:   .WORD POINT 7,TEXT,6
+.fi
+.PP
+.BR .WORD ", " .LONG " and " EXP
+emit full words.
+.B .BYTE
+packs fields of 1 through 36 bits.
+.BR .ASCII " and " .ASCIZ
+pack five seven-bit characters per word; ASCIZ appends a zero byte.
+SIXBIT packs six characters per word.
+A single-word SIXBIT literal requires slash delimiters and at most
+six characters.
+Quoted text is packed without escape decoding.
+.PP
+The third
+.B POINT
+argument is the DEC bit number of the byte's rightmost bit.
+Its encoded P field is 35 minus that number.
+Omission or a value of \-1 encodes P=36 for increment-before-access.
+.BR GIW " and " OWGBP
+describe global address words; symbolic global addresses require
+DOBJ2 output.
+.SS Expansion
+.B .INCLUDE
+reads a source file; relative paths are resolved from the including file.
+.BR .IF ", " .IFDEF ", " .IFNDEF ", " .ELSE " and " .ENDIF
+provide conditional assembly.
+IFDEF and IFNDEF use source-order symbol visibility.
+.BR .MACRO " and " .ENDM
+define macros with named or positional arguments.
+Direct and indirect recursion and nested macro definitions are rejected.
+.BR .REPT ", " .IRP " and " .IRPC
+repeat or iterate source up to the matching
+.BR .ENDR .
+Conditionals must not cross expansion boundaries.
+.SH OUTPUT FORMATS
+DXR contains a three-word header, initialized image words and a
+relocation bitmap.
+The header contains magic and entry, image and BSS sizes with flags,
+then TEXT,,STACK.
+Stack reservation is 1 through 1024 words.
+.PP
+DOBJ preserves sections, definitions, imports and relocation records.
+DOBJ1 is the normal object format.
+Explicit relocatable halfword addends must fit octal \-0400000
+through 0777777.
+DOBJ2 supports symbolic global address relocation; DOBJ3 supports
+full-word relocation using
+.BR %WORD36(anchor,addend) .
+The addend must be absolute.
+Do not mix DOBJ2 and DOBJ3 relocations in one object.
+.PP
+.BR .ABI " NATIVE71"
+and
+.BR .ABI " RAW72"
+tag the integer ABI without emitting words.
+Tagged objects use an A suffix in the format magic, for example DOBJ1A.
+Conflicting tags are errors.
+The linker and archiver must support the selected format.
+.SH LIMITS
+Source line buffer: 256 characters including the terminating zero.
+Symbol names: 63 characters; macro names: 62 characters.
+Macro arguments: nine; active macro levels: eight.
+Active repetition levels: eight; REPT count: 0 through 65535.
+Conditional levels: 18; include depth: eight below the main file.
+Large assemblies remain subject to available scratch space and
+output-format limits.
+.SH ENVIRONMENT
+.TP
+.B DAS_SCRATCH
+Directory for private work files.
+If unset and no
+.B \-T
+is given, anonymous stores use the host C library temporary-file
+facility and DXR uses a named phase file.
+.SH FILES
+.TP
+.I das2
+Matched private second-phase executable.
+When das is invoked with a directory component, das2 is selected from
+that directory; otherwise it is looked up in PATH.
+.TP
+.I PROGRAM.D2R
+Private DXR phase file without an explicit scratch directory or
+pipe mode. For an uppercase .DXR suffix, DAS replaces that suffix
+with .D2R; other output suffixes receive an appended .D2R.
+Use distinct output paths for concurrent assemblies.
+.SH EXIT STATUS
+Zero indicates successful assembly; a nonzero status indicates failure.
+Malformed input, undefined local symbols, invalid relocation,
+unsupported instructions and failed file operations are errors.
+.SH EXAMPLES
+.nf
+das \-B \-O example.dxr example.s
+das \-C \-O example.dobj example.s
+das \-P \-M \-L example.map \-O example.dxr example.s
+das \-T "$HOME/tmp" \-C \-O example.dobj example.s
+.fi
+.SH SEE ALSO
+.BR dlink ,
+.BR dxrcheck ,
+.BR dxrconvert ,
+.BR s6filter ,
+.BR s6text
+.PP
+The native DAIMOS command manual is DAS.SIXMD.

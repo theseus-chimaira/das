@@ -18,6 +18,10 @@ make install PDP10_PREFIX="$PDP10_PREFIX"
 The host programs are das, das2 (private DXR second phase), dxrcheck,
 dxrconvert, s6filter and s6text.
 Without an explicit PDP10_PREFIX make uses PREFIX (default /usr/local).
+The Unix command manual is installed in share/man/man1/das.1
+(relative to the prefix); read it with `man das` or `man -l das.1`.
+DAS.SIXMD is installed separately for DAIMOS image construction.
+Both destinations support DESTDIR, MANDIR and MANUALDIR as appropriate.
 
 The native build requires current KCC, DLINK and DAIMOS headers:
 
@@ -72,7 +76,8 @@ native DAS uses one process, six overlays and one fixed window. DASLIN
 is the expanded-source stream. The native installation requires only
 the matched DAS image and DOVL bundle.
 
-- [DAS.SIXMD](DAS.SIXMD): authoritative command, syntax and format manual.
+- [das.1](das.1): Unix host assembler manual (section 1).
+- [DAS.SIXMD](DAS.SIXMD): native DAIMOS command manual.
 - [STATUS.md](STATUS.md): current implementation and qualification state.
 - [TODO.md](TODO.md): remaining work and acceptance requirements.
 - Engineering design, measurements and historical comparisons:
