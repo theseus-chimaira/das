@@ -1,0 +1,61 @@
+.TH S6TEXT 1 "2026-12-14" "DAIMOS" "User Commands"
+.SH NAME
+s6text \- encode, decode and check DAIMOS S6REC text files
+.SH SYNOPSIS
+.B s6text \-\-encode
+.I input output
+.br
+.B s6text \-\-decode
+.I input output
+.br
+.B s6text \-\-check
+.I input
+.SH DESCRIPTION
+.B s6text
+converts between SIXBIT-safe character lines and DAIMOS S6REC text
+records in host word containers.
+It does not fold case or translate arbitrary characters into SIXBIT.
+Use distinct input and output files; an existing output is truncated
+and a failed conversion can leave partial output.
+File arguments are required; a hyphen is not a standard-stream option.
+.SH OPTIONS
+.TP
+.B \-\-encode
+Read character lines and write S6REC records.
+Only ASCII octal 040 through 0137, CR and LF are accepted.
+CR is discarded, LF terminates a record, and a final nonempty
+unterminated line is written as a record.
+Empty lines are preserved.
+.TP
+.B \-\-decode
+Read S6REC records and write their characters followed by one LF
+per record.
+.TP
+.B \-\-check
+Read and check the record structure without creating an output file.
+Rejects malformed headers, truncated records and invalid host word
+containers. Successful checks are silent.
+.SH FORMAT
+Each S6REC text record starts with one 36-bit header containing
+the text type and character count.
+The following words contain up to six SIXBIT characters per word,
+most significant character first.
+The last word is padded with zero bits on encoding.
+The character count, not the padding, determines the text length.
+The checker does not require unused character slots to be zero.
+.PP
+On Unix, each 36-bit word occupies eight little-endian bytes with
+the upper 28 bits zero.
+These files are not ordinary ASCII files.
+.SH EXIT STATUS
+0 on success; 1 on invalid input, incorrect invocation or conversion
+or file failure.
+.SH EXAMPLES
+.nf
+s6text \-\-encode notes.txt notes.s6
+s6text \-\-check notes.s6
+s6text \-\-decode notes.s6 decoded.txt
+.fi
+.SH SEE ALSO
+.BR s6filter (1),
+.BR das (1)

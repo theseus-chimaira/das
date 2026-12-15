@@ -13593,7 +13593,7 @@ static int assemble_file(const char *infile, const char *outfile,
 static void usage(void)
 {
     fprintf(stderr,
-        "usage: das [-C] [-B|-K] [-A|-S] [-P] [-M] [-L out.labels] [-T dir] "
+        "usage: das [-C] [-K] [-A|-S|-U] [-P] [-M] [-L out.labels] [-T dir] "
         "-O output in.s\n");
 }
 #endif
@@ -13791,8 +13791,6 @@ static int das_main_text(int argc, char **argv)
     for (i = 1; i < argc; i++) {
         if (compat_legacy && strcmp(argv[i], "-c") == 0) {
             das_object_mode = 1;
-        } else if (compat_legacy && strcmp(argv[i], "-b") == 0) {
-            das_strict_base = 1;
         } else if (compat_legacy && strcmp(argv[i], "-k") == 0) {
             das_strict_base = 1;
             das_kernel_mode = 1;
@@ -13818,8 +13816,10 @@ static int das_main_text(int argc, char **argv)
             scratch = argv[++i];
         } else if (strcmp(argv[i], "-C") == 0) {
             das_object_mode = 1;
-        } else if (strcmp(argv[i], "-B") == 0) {
-            das_strict_base = 1;
+        } else if (strcmp(argv[i], "-U") == 0) {
+            /* TODO: decode UTF-9 source before parsing. */
+            fprintf(stderr, "das: UTF-9 input not implemented\n");
+            return 1;
         } else if (strcmp(argv[i], "-K") == 0) {
             das_strict_base = 1;
             das_kernel_mode = 1;
@@ -13992,15 +13992,14 @@ static int das_phase2_exec(const das_word_t *output_record)
 #endif
 
 #if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 6
-#ifdef DAS_NATIVE_STAGE
-static int das_scratch_error(void)
+static int das_setup_error(const char *s)
 {
-    const char *s = "DAS SCRATCH ERROR\n";
     while (*s)
         (void)dsys_writechar(DSYS_STDERR, *s++);
     return 1;
 }
 
+#ifdef DAS_NATIVE_STAGE
 int das_setup_entry(void *arg)
 {
     struct das_native_job *job = (struct das_native_job *)arg;
@@ -14080,8 +14079,9 @@ int das_native_main(int argc, kword_t **argv)
                 return 1;
             have_scratch = 1;
 #endif
-        } else if (strcmp(argtext, "-B") == 0) {
-            das_strict_base = 1;
+        } else if (strcmp(argtext, "-U") == 0) {
+            /* TODO: decode UTF-9 source before parsing. */
+            return das_setup_error("DAS UTF-9 NOT IMPLEMENTED\n");
         } else if (strcmp(argtext, "-K") == 0) {
             das_strict_base = 1;
             das_kernel_mode = 1;
@@ -14147,10 +14147,10 @@ int das_native_main(int argc, kword_t **argv)
     if (n == 0U || n + 9U > KPATH_MAX_CHARS ||
         das_native_pack_path(scratch, packed) != 0 ||
         dsys_stat(packed, &st) != 0 || st.type != VFS_TYPE_DIR)
-        return das_scratch_error();
+        return das_setup_error("DAS SCRATCH ERROR\n");
     pid = (unsigned int)dsys_getpid();
     if (pid == 0U || pid > DAS_HALF_MASK)
-        return das_scratch_error();
+        return das_setup_error("DAS SCRATCH ERROR\n");
     if (scratch[n-1U] != '/')
         scratch[n++] = '/';
     scratch[n++] = 'D';
@@ -14165,7 +14165,7 @@ int das_native_main(int argc, kword_t **argv)
     job->ctx->object_mode = das_object_mode;
     if (store_init(job->ctx, scratch) != 0 ||
         ir_store_begin(job->ctx) != 0)
-        return das_scratch_error();
+        return das_setup_error("DAS SCRATCH ERROR\n");
     das_note_work(job->ctx, 0U);
     return 0;
 #else

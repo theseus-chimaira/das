@@ -20,13 +20,15 @@ DAIMOS_REPO ?= ../DAIMOS
 NATIVE_BUILD_DIR ?= build-native
 PDP10_KCC ?= ${PDP10_PREFIX}/bin/kcc
 PDP10_DLINK ?= ${PDP10_PREFIX}/bin/dlink
+PDP10_OVLPACK ?= ${PDP10_PREFIX}/bin/ovlpack
+OVLPACK_FLAGS = --manifest-symbol das_overlay_manifest --window-symbol das_overlay_window
 NATIVE_DAS ?= ./das
 NATIVE_KCCFLAGS ?= -Pgnu99 -O -x=pdp6 -m=gas
 
 # Native DAS uses KCC with a resident dispatcher and six overlays.
 MANUAL = DAS.SIXMD
 MANUALDIR ?= ${PDP10_PREFIX}/share/daimos/manual
-HOST_MANUAL = das.1
+HOST_MANUALS = das.1 dxrcheck.1 dxrconvert.1 s6filter.1 s6text.1
 MANDIR ?= ${PDP10_PREFIX}/share/man
 NATIVE_CPPFLAGS = \
 	-I${DAIMOS_REPO}/system/kernel/boot \
@@ -102,9 +104,9 @@ $(addprefix ${NATIVE_OVERLAY_DIR}/,$(addsuffix .s,${NATIVE_OVERLAY_NAMES})): ${N
 ${NATIVE_OVERLAY_DIR}/%.dobj: ${NATIVE_OVERLAY_DIR}/%.s das
 	${NATIVE_DAS} -C -L ${NATIVE_OVERLAY_DIR}/$*.labels -O $@ $<
 
-${NATIVE_OVERLAY_DIR}/placeholder.s: das_overlay_pack.py
+${NATIVE_OVERLAY_DIR}/placeholder.s: ${PDP10_OVLPACK}
 	mkdir -p ${NATIVE_OVERLAY_DIR}
-	python3 $< --placeholder $@ --count 6
+	$< ${OVLPACK_FLAGS} --placeholder $@ --count 6
 
 ${NATIVE_OVERLAY_DIR}/resident-pre.dxr: ${NATIVE_OVERLAY_DIR}/resident.dobj ${NATIVE_BUILD_DIR}/das-overlay-loader.dobj ${NATIVE_OVERLAY_DIR}/placeholder.dobj ${NATIVE_COMMON_OBJS}
 	${PDP10_DLINK} --daimos-uuo-relax -b 020 -o $@ -M ${NATIVE_OVERLAY_DIR}/resident-pre.map \
@@ -118,14 +120,14 @@ native-overlay-bundle: native-overlay-objects
 .PHONY: publish-native
 NATIVE_PUBLISH ?= 1
 # Grouped outputs: either missing member forces a verified relink.
-${NATIVE_BUILD_DIR}/das.dxr ${NATIVE_BUILD_DIR}/DOVL &: ${NATIVE_OVERLAY_DIR}/resident-pre.dxr ${NATIVE_OVERLAY_OBJS} das_overlay_pack.py Makefile
+${NATIVE_BUILD_DIR}/das.dxr ${NATIVE_BUILD_DIR}/DOVL &: ${NATIVE_OVERLAY_DIR}/resident-pre.dxr ${NATIVE_OVERLAY_OBJS} ${PDP10_OVLPACK} Makefile
 	$(MAKE) publish-native
 
 publish-native:
 	@set -eu; work=$$(mktemp -d '${NATIVE_OVERLAY_DIR}/bundle.XXXXXX'); \
 	ok=0; trap 'if [ "$$ok" = 0 ]; then rm -rf "$$work"; fi' 0; \
 	trap 'exit 1' 1 2 3 15; \
-	python3 das_overlay_pack.py --max-user-words 14336 --stream-order 5,0,1,2,3,4 ${NATIVE_LIVE_TAIL} --capacity ${NATIVE_OVERLAY_WINDOW} \
+	${PDP10_OVLPACK} ${OVLPACK_FLAGS} --max-user-words 14336 --stream-order 5,0,1,2,3,4 ${NATIVE_LIVE_TAIL} --capacity ${NATIVE_OVERLAY_WINDOW} \
 	    --resident-map ${NATIVE_OVERLAY_DIR}/resident-pre.map \
 	    --resident-image ${NATIVE_OVERLAY_DIR}/resident-pre.dxr \
 	    --dlink ${PDP10_DLINK} --out "$$work/overlays" ${NATIVE_OVERLAY_OBJS}; \
@@ -134,7 +136,7 @@ publish-native:
 	    -M "$$work/das-overlay.map" ${NATIVE_COMMON_OBJS} \
 	    ${NATIVE_OVERLAY_DIR}/resident.dobj ${NATIVE_BUILD_DIR}/das-overlay-loader.dobj \
 	    "$$work/manifest.dobj"; \
-	python3 das_overlay_pack.py --max-user-words 14336 --stream-order 5,0,1,2,3,4 ${NATIVE_LIVE_TAIL} --verify-bundle "$$work/overlays/DOVL" \
+	${PDP10_OVLPACK} ${OVLPACK_FLAGS} --max-user-words 14336 --stream-order 5,0,1,2,3,4 ${NATIVE_LIVE_TAIL} --verify-bundle "$$work/overlays/DOVL" \
 	    --resident-map ${NATIVE_OVERLAY_DIR}/resident-pre.map \
 	    --resident-image ${NATIVE_OVERLAY_DIR}/resident-pre.dxr \
 	    --final-map "$$work/das-overlay.map" --final-image "$$work/das-overlay.dxr"; \
@@ -175,13 +177,15 @@ install:
 	cp "${MANUAL}" "${DESTDIR}${MANUALDIR}/DAS.SIXMD"
 	chmod 444 "${DESTDIR}${MANUALDIR}/DAS.SIXMD"
 	mkdir -p "${DESTDIR}${MANDIR}/man1"
-	install -m 644 "${HOST_MANUAL}" "${DESTDIR}${MANDIR}/man1/das.1"
+	install -m 644 ${HOST_MANUALS} "${DESTDIR}${MANDIR}/man1/"
 
 uninstall:
 	for f in ${PROGRAMS}; do \
 		${RM} "${DESTDIR}${BINDIR}/$$f"; \
 	done
-	${RM} "${DESTDIR}${MANDIR}/man1/das.1"
+	for f in ${HOST_MANUALS}; do \
+		${RM} "${DESTDIR}${MANDIR}/man1/$$f"; \
+	done
 	${RM} "${DESTDIR}${MANUALDIR}/DAS.SIXMD"
 
 clean:

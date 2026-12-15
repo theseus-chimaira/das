@@ -1,0 +1,84 @@
+.TH DXRCONVERT 1 "2026-12-14" "DAIMOS" "User Commands"
+.SH NAME
+dxrconvert \- convert a DXR executable into an absolute load stream
+.SH SYNOPSIS
+.B dxrconvert
+.I mode
+.BI \-b " base"
+.RB [ \-g | \-\-go | \-\-no-go ]
+.I input.dxr output
+.SH DESCRIPTION
+.B dxrconvert
+reads a DAIMOS DXR executable in the host eight-byte word container
+and converts its initialized image into an absolute load stream.
+The selected base is added to the right half of each image word
+marked in the relocation bitmap, modulo the 18-bit address range.
+The entry address is adjusted by the same base.
+The input image must be nonempty and structurally valid.
+No BSS or stack storage is emitted or initialized by this tool.
+.PP
+The result is a load stream, not another DXR or a DOBJ file.
+Select a mode appropriate to the target loader and memory layout.
+The converter does not check the installed core size or reserve
+memory for the program.
+.SH OPTIONS
+.TP
+.BR \-b ", " \-\-base " " \fIbase\fP
+Required load address in octal, within 000000 through 777777.
+Supply a valid octal value: the current parser masks the result
+to 18 bits and maps malformed values to zero.
+.TP
+.B \-g
+.TQ
+.B \-\-go
+Emit a final transfer to the relocated entry point (default).
+.TP
+.B \-\-no-go
+Omit the final transfer when the selected format permits it.
+.SH OUTPUT MODES
+.TP
+.B \-\-simh
+Generate text SIMH deposit commands, followed by a GO command
+unless suppressed.
+.TP
+.B \-\-rim
+.TQ
+.B \-\-pt
+Generate the same RIM10B paper-tape format in both modes:
+bootstrap header, counted block, checksum and optional final JRST.
+.TP
+.B \-\-pdp6-readin
+Generate a PDP-6 executable read-in stream of DATAI instructions
+interleaved with image words.
+With the default transfer enabled, append JRST and a final drain word.
+.TP
+.B \-\-ka10-readin
+Generate a KA10 hardware read-in stream: IOWD, initialized words
+and final JRST in a single counted block.
+There is no software RIM checksum.
+The final transfer is mandatory, the initialized image must contain
+fewer than octal 400000 words, and the complete block including
+JRST must fit without address wrap.
+.PP
+All paper-tape modes serialize each 36-bit word as six bytes,
+each containing six data bits and the octal 200 marker.
+.SH EXIT STATUS
+.TP
+.B 0
+Success.
+.TP
+.B 1
+Malformed DXR or an invalid KA10 counted block.
+.TP
+.B 2
+Incorrect invocation, allocation or file-access/output failure.
+.SH EXAMPLES
+.nf
+dxrconvert \-\-simh \-b 1000 program.dxr program.ini
+dxrconvert \-\-rim \-b 1000 program.dxr program.rim
+dxrconvert \-\-pdp6-readin \-b 060 loader.dxr loader.pt
+dxrconvert \-\-ka10-readin \-b 060 loader.dxr loader.pt
+.fi
+.SH SEE ALSO
+.BR dxrcheck (1),
+.BR das (1)

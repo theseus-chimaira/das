@@ -1,0 +1,48 @@
+.TH S6FILTER 1 "2026-12-14" "DAIMOS" "User Commands"
+.SH NAME
+s6filter \- canonicalize assembly source into DAIMOS S6REC
+.SH SYNOPSIS
+.B s6filter
+.RI [ input | \- " [" output | \- "]]"
+.SH DESCRIPTION
+.B s6filter
+prepares host/compiler assembly source for SIXBIT storage.
+It replaces each tab with one space and converts lowercase ASCII
+letters to uppercase in source syntax.
+Unlike
+.BR s6text (1),
+it performs assembly-oriented canonicalization before encoding.
+It rejects lowercase detected in semantic quoted data rather than
+silently changing such data.
+This check is not a general assembly-language parser.
+.PP
+LF and CRLF terminate lines; bare CR is rejected.
+A final nonempty line need not end in LF.
+Lines may contain at most 255 input characters, excluding the line
+terminator. Characters outside the SIXBIT range (ASCII octal 040
+through 0137) after canonicalization are rejected.
+.PP
+Input and output default to standard input and standard output.
+A hyphen selects the corresponding standard stream explicitly.
+Use distinct files when both paths are supplied.
+Output may be partial on failure.
+.SH FORMAT
+Output is S6REC text, with one length-bearing header word per line
+followed by packed SIXBIT characters.
+Each 36-bit word is stored in eight little-endian bytes with zero
+upper bits. See
+.BR s6text (1)
+for record details.
+.SH EXIT STATUS
+0 on success; 1 on incorrect invocation, invalid source or detected
+file or conversion failure.
+.SH EXAMPLES
+.nf
+s6filter source.s source.s6
+s6filter < source.s > source.s6
+s6filter \- source.s6 < source.s
+s6text \-\-check source.s6
+.fi
+.SH SEE ALSO
+.BR s6text (1),
+.BR das (1)

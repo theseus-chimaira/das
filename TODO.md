@@ -12,9 +12,11 @@ RAM, then execution speed. Disk size is secondary.
   relocation oracles, not only an older DAS executable. Preserve all
   existing instruction, macro, expansion, assignment, literal, symbol,
   relocation and diagnostic limits.
-- [ ] Reconcile the historical nonbase opcode oracle with the documented
-  integer-profile policy, including ADJBP, ADJSP and XMOVEI. Preserve
-  historical results; do not confuse mnemonic acceptance with ISA legality.
+- [ ] Reconcile the historical nonbase opcode oracle with the remaining
+  -K integer-profile policy, including ADJBP, ADJSP and XMOVEI. Preserve
+  historical results; do not confuse mnemonic acceptance with ISA legality. Historical manual oracles that
+  explicitly select the removed strict-base flag must use their pinned
+  assembler; migrate current acceptance to the remaining interface.
 - [ ] Migrate the remaining two-word DXR assumptions in pdp10-testkit
   (run-das-stream-tests.sh, run-das-tests.sh and the BYTE/label
   expression oracle) to the current three-word header. Preserve their
@@ -36,6 +38,13 @@ RAM, then execution speed. Disk size is secondary.
   KCC, DAS and DLINK; compare both native generations' artifacts exactly.
 
 ## P1 - Native RAM and overlay correctness
+
+- [ ] Complete native self-hosting using shared OVLPACK in daimos-tools:
+  native word and DOBJ symbol object I/O, native command orchestration
+  and native MAKE recipes. Native DLINK -E fixed-base symbol export
+  and ordinary re-import are guest-qualified; native hash arithmetic
+  passes both CPUs and compilers. The installed Unix C replacement
+  is qualified and the DAS Python packer has been removed.
 
 - [ ] Preserve the existing 14336-word rounded user-extent gate and
   1024-word stack reserve. Independently measure the full 16384-word
@@ -61,6 +70,28 @@ RAM, then execution speed. Disk size is secondary.
   representative large inputs, worst nesting, long environment and
   concurrent jobs. Retain the smaller proven implementation, with RAM
   first and speed a close second. Do not relax independent gates.
+
+## Deferred input support
+
+- [ ] Implement UTF-9 source input selected by -U (RFC 4042).
+  Define native and host file representation against the existing
+  DAIMOS UTF-9 policy; reuse shared decoding routines where available.
+  The current stub fails before opening source or output files.
+  Preserve existing ASCII/S6REC defaults and parser limits.
+
+## Deferred native utilities
+
+The Unix manuals document the implemented host utilities. The native
+SIXMD drafts are not installed until the corresponding ports are ready.
+
+- [ ] S6TEXT: implement the planned encode/decode/check interface in
+  S6TEXT.SIXMD using native word streams and shared ASCII2SIX/SIX2ASCII
+  routines. Assess merging S6FILTER instead of adding a duplicate.
+- [ ] DXRCHECK: implement bounded-memory structural checks and inspection
+  described in DXRCHECK.SIXMD; reuse DXRINFO's header handling.
+- [ ] DXRCONVERT: agree native output formats and invocation with the
+  media/device policy before implementing DXRCONVERT.SIXMD.
+  Do not import host simulator container semantics.
 
 ## P2 - Focused optimization investigations
 
@@ -112,5 +143,5 @@ pdp10-doc/TOOLCHAIN/DAS-NATIVE-MEMORY.MD.
   a failed experimental idea. No unaccepted installations.
 
 Update pdp10-doc and PROJECT-STATE.MD when work is completed; keep
-DAS.SIXMD in this repository. Historical detailed plans and measurements
+command manuals in this repository. Historical detailed plans and measurements
 remain in Git history and the engineering reference documents.

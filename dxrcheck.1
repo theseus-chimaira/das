@@ -1,0 +1,63 @@
+.TH DXRCHECK 1 "2026-12-14" "DAIMOS" "User Commands"
+.SH NAME
+dxrcheck \- check and inspect a DAIMOS DXR executable image
+.SH SYNOPSIS
+.B dxrcheck
+.RB [ \-q ]
+.RB [ \-d | \-\-dump ]
+.RB [ \-r | \-\-relocs ]
+.I file.dxr
+.SH DESCRIPTION
+.B dxrcheck
+reads a DXR file and checks its container and structural consistency.
+DXR is a directly loadable DAIMOS executable containing a three-word
+header, initialized image words and a relocation bitmap.
+The header contains magic and entry, image size and BSS size with
+flags, and TEXT,,STACK.
+On Unix, a 36-bit word occupies eight little-endian bytes with
+the upper 28 bits zero.
+.PP
+The checker validates the container words, magic, image and entry
+bounds, TEXT and stack metadata, and exact file length.
+The stack reservation must be 1 through 1024 words.
+The bitmap occupies one word per 36 initialized image words, rounded up.
+The default report prints image, BSS, entry and bitmap sizes or offsets
+in octal.
+This is structural checking, not an instruction validator or a guarantee
+that the DAIMOS loader will admit the image.
+.SH OPTIONS
+.TP
+.B \-q
+Suppress the default success report.
+Does not suppress error messages or explicitly requested inspection.
+.TP
+.BR \-d ", " \-\-dump
+Print summary and purity information, the first two header words,
+initialized image words and relocation bitmap words with their
+relocated image offsets.
+The third header word is checked but is not printed separately.
+.TP
+.BR \-r ", " \-\-relocs
+Print the number of set relocation bits within the image and their
+zero-based octal image offsets.
+If both inspection options are supplied, the dump takes precedence.
+.SH EXIT STATUS
+.TP
+.B 0
+Valid structure.
+.TP
+.B 1
+Invalid DXR or malformed word container.
+.TP
+.B 2
+Incorrect invocation, allocation or file-access failure.
+.SH EXAMPLES
+.nf
+dxrcheck program.dxr
+dxrcheck \-q program.dxr
+dxrcheck \-\-dump program.dxr
+dxrcheck \-\-relocs program.dxr
+.fi
+.SH SEE ALSO
+.BR das (1),
+.BR dxrconvert (1)

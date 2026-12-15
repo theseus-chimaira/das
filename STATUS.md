@@ -10,7 +10,9 @@ Host DXR assembly uses matched DAS/DAS2 binaries and private DASCTX
 transport; host DOBJ assembly is in-process. Native DAS uses one
 process, six overlays and one fixed window with a matching DOVL bundle.
 DASLIN is the expanded-source stream. Instruction rewriting is removed;
-the public -F option is an accepted no-op. The old native phase
+the public -F option is an accepted no-op. The retired strict-base option is no
+longer accepted; -K retains the kernel profile. -U is a UTF-9 stub
+that reports an error without assembling or writing output. The old native phase
 executables and older overlay identities are retired.
 
 All current source and generated artifact names are canonical.
@@ -32,7 +34,7 @@ The private build used current KCC, DLINK and DAIMOS headers, with
 | Rounded user allocation | 14336 |
 | Overlay window | 10048 |
 | Protected tail | 273 |
-| DOVL bundle on disk | 39616 |
+| DOVL bundle on disk | 39641 |
 
 The unchanged 14K user-extent gate and exact manifest relink check
 pass. Another 380 logical words must be saved to reach 13K at the
@@ -43,12 +45,22 @@ are not current acceptance.
 ## Regression status
 
 Fresh host and native builds pass after removing the build/install
-wrappers and manual-check dependencies. The native DAS/DOVL pair is
-byte-identical to the previous qualified build. Installation and
+wrappers and manual-check dependencies. The earlier build-only cleanup preserved the native pair byte-for-byte.
+The subsequent input-option change rebuilds the matching pair and
+retains its 14336-word allocation. Installation and
 uninstallation pass in a staged prefix; installation refuses missing
 binaries without invoking a compiler. Manual SIXMD and mandoc lint
 checks pass independently. No dedicated manual test target is needed.
-Eight of eleven replayed host suites pass: fast input/parser tests,
+The current fast suite passes with the retired option rejected and
+the UTF-9 stub refusing to overwrite an existing output. Host file,
+pipe and DOBJ paths refuse -U and -B without creating output;
+the legacy -b spelling is also rejected. Six old/new image/object
+comparisons and three retained kernel-profile rejection checks pass.
+The native stub is build-qualified; execution in a native guest
+remains open. Historical strict-profile oracles still require their
+original assembler; the active full suite still needs DXR migration.
+
+Eight of eleven previously replayed host suites pass: fast input/parser tests,
 phase IR, phase transport, DOBJ linking, S6FILTER, S6TEXT, long
 identifiers and WORD36. The stream suite, full host suite and BYTE
 label-expression oracle stop at obsolete two-word DXR header
@@ -57,10 +69,10 @@ defect is demonstrated by those three failures. Native guest acceptance
 and the complete independent opcode oracle are not yet replayed.
 
 Native DAS SHA-256:
-0c3e3dccce90edae42247036a8615e51abd38f99d0af3b5854e124d88e824fbb
+c26deb9234bed362a01c4d4134808ce9195cfe958043b795bcaec87946d84561
 
 DOVL SHA-256:
-4c689960b41ec5dd881edf803ae9a8e209514e21a744cafb8d890e2a91dbd29c
+53ac1603d0d4c70b2189cbcfbb92b0b70efb8add0212ca2a2f7b57c214ec80c4
 
 ## Historical evidence
 
@@ -75,3 +87,29 @@ the pre-cleanup commit 32ef112. The full local pre-edit documents,
 tool fingerprints, build logs and replay logs are retained under
 HOME/tmp/das-consolidation.xnLZlQ. No live toolchain installation
 was performed by this qualification.
+
+## Utility manuals
+
+The four public host utilities s6text, s6filter, dxrcheck and
+dxrconvert have individual Unix section-1 manuals. The install and
+uninstall rules handle all five public Unix manuals, including DAS.
+S6TEXT, DXRCHECK and DXRCONVERT have explicitly provisional native
+SIXMD manuals; these are not installed until the ports are available.
+A separate native S6FILTER port is not committed. All five Unix
+manuals pass mandoc lint and render; all four SIXMD files pass the
+manual validator. Staged installation/uninstallation, existing
+S6TEXT/S6FILTER regressions, DXR inspection and five conversion
+modes pass. No utility implementation or native runtime change.
+
+## Shared overlay packer
+
+The DAS build uses the installed OVLPACK C utility from daimos-tools.
+The old Python packer was removed. Fresh host-driven native DAS/DOVL
+is byte-identical to the previous input-option build: six overlays,
+10048-word window, 39641-word bundle and 14336-word rounded user
+allocation. Placeholder, all linked overlay images/maps, final
+manifest and DOVL match the Python reference exactly. Existing
+static/dynamic window regressions and all 15 negative controls pass.
+Native OVLPACK execution and full self-hosting remain open. The
+three experimental DSH overlay builds fail earlier at an undefined
+dsh_parse_reader during resident linking, not in OVLPACK.
