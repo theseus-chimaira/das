@@ -40,11 +40,12 @@ RAM, then execution speed. Disk size is secondary.
 ## P1 - Native RAM and overlay correctness
 
 - [ ] Complete native self-hosting using shared OVLPACK in daimos-tools:
-  native word and DOBJ symbol object I/O, native command orchestration
-  and native MAKE recipes. Native DLINK -E fixed-base symbol export
-  and ordinary re-import are guest-qualified; native hash arithmetic
-  passes both CPUs and compilers. The installed Unix C replacement
-  is qualified and the DAS Python packer has been removed.
+  native DOBJ symbol object input, manifest object output, command
+  orchestration and native MAKE recipes. The common packer core,
+  native word I/O and DLINK -E export/re-import are guest-qualified.
+  The host core reproduces the DAS resident and bundle exactly.
+  The installed Unix replacement remains qualified; Python packer
+  removed.
 
 - [ ] Preserve the existing 14336-word rounded user-extent gate and
   1024-word stack reserve. Independently measure the full 16384-word
