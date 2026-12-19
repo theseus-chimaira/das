@@ -3647,7 +3647,12 @@ static int wordfile_read(struct das_wordfile *wf, unsigned int first,
     return wordfile_read_words(wf, words, count);
 }
 
-static void pack_text_words(das_word_t *words, unsigned int nwords,
+#endif /* native stage */
+
+/* Text packing is used in each symbol/literal overlay. Keep one
+ * resident copy instead of duplicating both loops in every payload. */
+#if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 0
+DAS_RESIDENT_FN void pack_text_words(das_word_t *words, unsigned int nwords,
                             const char *text, unsigned int nchars)
 {
     unsigned int i;
@@ -3674,7 +3679,7 @@ static void pack_text_words(das_word_t *words, unsigned int nwords,
     }
 #endif
 }
-static void unpack_text_words(char *text, unsigned int cap,
+DAS_RESIDENT_FN void unpack_text_words(char *text, unsigned int cap,
                               const das_word_t *words,
                               unsigned int nchars)
 {
@@ -3703,6 +3708,15 @@ static void unpack_text_words(char *text, unsigned int cap,
     text[nchars] = 0;
 #endif
 }
+#else
+extern void pack_text_words(das_word_t *words, unsigned int nwords,
+                            const char *text, unsigned int nchars);
+extern void unpack_text_words(char *text, unsigned int cap,
+                              const das_word_t *words,
+                              unsigned int nchars);
+#endif
+
+#if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 1 || DAS_NATIVE_STAGE == 2 || DAS_NATIVE_STAGE == 3 || DAS_NATIVE_STAGE == 4 || DAS_NATIVE_STAGE == 5
 static das_word_t sym_hash(const char *name)
 {
     das_word_t hash;
@@ -4227,12 +4241,13 @@ static das_word_t weak_symbol_hash(const char *name)
     return das_mask36(sym_hash(name) ^ DAS_W(0636363636363));
 }
 
-static int obj_symbol_weak(struct asmctx *c, const char *name)
+static unsigned int obj_symbol_weak(struct asmctx *c, const char *name)
 {
     struct sym marker;
     return c->weak_declared &&
            find_sym_hashed(c, name, weak_symbol_hash(name), &marker) &&
-           marker.sec == (DAS_SEC_ABS | DAS_SYM_KIND_VIS);
+           marker.sec == (DAS_SEC_ABS | DAS_SYM_KIND_VIS) ?
+           (unsigned int)marker.off : 0U;
 }
 
 static void add_sym_hashed(struct asmctx *c, const char *name,
@@ -4410,12 +4425,12 @@ static int native_obj_global_list(struct asmctx *c, const char *rest, int weak)
             name[n++] = *p++;
         }
         name[n] = 0;
-        (void)obj_global_add(c, name);
+        n = obj_global_add(c, name);
         if (weak) {
             c->weak_declared = 1;
             if (!obj_symbol_weak(c, name))
                 add_sym_hashed(c, name, weak_symbol_hash(name),
-                    DAS_SEC_ABS | DAS_SYM_KIND_VIS, DAS_W(0));
+                    DAS_SEC_ABS | DAS_SYM_KIND_VIS, (das_word_t)n);
         }
         while (*p != 0 && isspace((unsigned char)*p))
             p++;
@@ -4440,7 +4455,9 @@ static int obj_reloc_add(struct asmctx *c, int loc_sec, unsigned int offset,
         c->obj_reloc_count >= DAS_HALF_MASK ||
         offset > DAS_HALF_MASK || symbol > DAS_HALF_MASK ||
         loc_sec < DAS_SEC_TEXT || loc_sec > DAS_SEC_DATA ||
-        target_sec < DAS_SEC_ABS || target_sec > DAS_SEC_BSS ||
+        target_sec < DAS_SEC_ABS ||
+        (target_sec > DAS_SEC_BSS &&
+         !(target_sec == DAS_SEC_REL && type == DAS_OBJ_RELOC_SYMBOL_RH18)) ||
         type < DAS_OBJ_RELOC_LOCAL_RH18 ||
         (type > DAS_OBJ_RELOC_SYMBOL_LH18 && type != DAS_OBJ_RELOC_WORD36))
         return -1;
@@ -4548,12 +4565,12 @@ static int obj_parse_global_list(struct asmctx *c, const char *rest, int weak)
             name[n++] = *p++;
         }
         name[n] = 0;
-        (void)obj_global_add(c, name);
+        n = obj_global_add(c, name);
         if (weak) {
             c->weak_declared = 1;
             if (!obj_symbol_weak(c, name))
                 add_sym_hashed(c, name, weak_symbol_hash(name),
-                    DAS_SEC_ABS | DAS_SYM_KIND_VIS, DAS_W(0));
+                    DAS_SEC_ABS | DAS_SYM_KIND_VIS, (das_word_t)n);
         }
         while (*p != 0 && isspace((unsigned char)*p))
             p++;
@@ -5673,21 +5690,21 @@ static struct expr_value expr_resolve_name(struct expr_state *st,
     unsigned int gi;
 
     out = expr_abs(DAS_W(0));
+#if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE != 1
     if (st->c->object_mode && !st->c->pass1_active &&
-        !st->c->eval_fixed_alias && obj_symbol_weak(st->c, tok)) {
-        gi = obj_global_find(st->c, tok);
-        if (gi == 0U) {
-            expr_error(st, "missing weak object symbol");
-            return out;
-        }
+        !st->c->eval_fixed_alias &&
+        (gi = obj_symbol_weak(st->c, tok)) != 0U) {
         st->c->eval_weak_symbol = gi;
         out.rel = 1;
         expr_set_symbol(&out, gi);
         return out;
     }
+#endif
     if (!find_sym(st->c, tok, &sym)) {
+#if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE != 1
         gi = 0U;
         if (st->c->pass1_active) {
+#endif
             gi = forward_anchor(st->c, tok,
                 st->c->object_mode || st->c->eval_silent, local_label);
             if (gi != 0U) {
@@ -5696,6 +5713,7 @@ static struct expr_value expr_resolve_name(struct expr_state *st,
                 out.symbol = gi;
                 return out;
             }
+#if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE != 1
         }
         if (st->c->object_mode && !st->c->pass1_active)
             gi = local_label ? obj_global_find(st->c, tok) :
@@ -5705,13 +5723,18 @@ static struct expr_value expr_resolve_name(struct expr_state *st,
             expr_set_symbol(&out, gi);
             return out;
         }
+#endif
         goto undefined;
     }
     if (!resolve_set_symbol(st->c, &sym))
         goto undefined;
     if ((sym.sec & DAS_SYM_SEC_MASK) == DAS_SEC_FWD) {
         gi = assignment_identity(st->c, sym.name, DAS_SEC_FWD);
-        if (!st->c->pass1_active || gi == 0U)
+        if (
+#if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE != 1
+            !st->c->pass1_active ||
+#endif
+            gi == 0U)
             goto undefined;
         out.value = sym.off;
         out.rel = 1;
@@ -6293,7 +6316,9 @@ static int eval_expr_radix(struct asmctx *c, const char *in, unsigned int dot,
     st.default_base = default_base;
     st.failed = 0;
     c->eval_packed_rh = 0;
+#if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE != 1
     c->eval_weak_symbol = 0U;
+#endif
 #ifdef DAS_NATIVE_STAGE
     if (st.p == end) {
 #else

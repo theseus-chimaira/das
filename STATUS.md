@@ -1,6 +1,6 @@
 # DAS status
 
-Current source/build qualification: 2026-12-14. This is a snapshot of
+Current source/build qualification: 2026-12-19. This is a snapshot of
 the current implementation, not a cumulative experiment log.
 See TODO.md for open work and DAS.SIXMD for the command contract.
 
@@ -26,23 +26,31 @@ The private build used current KCC, DLINK and DAIMOS headers, with
 
 | Component | Words |
 | --- | ---: |
-| Initialized image | 2073 |
-| BSS (includes overlay window) | 10579 |
+| Initialized image | 2170 |
+| BSS (includes overlay window) | 10582 |
 | Stack reserve | 1024 |
 | Origin | 16 |
-| Logical extent | 13692 |
+| Logical extent | 13792 |
 | Rounded user allocation | 14336 |
 | Overlay window | 10048 |
 | Protected tail | 273 |
-| DOVL bundle on disk | 39641 |
+| DOVL bundle on disk | 39557 |
 
 The unchanged 14K user-extent gate and exact manifest relink check
-pass. Another 380 logical words must be saved to reach 13K at the
+pass. Another 480 logical words must be saved to reach 13K at the
 same stack reserve. The full 16K attributed physical peak has not
 been measured for this build; historical guest/stack observations
 are not current acceptance.
 
 ## Regression status
+
+The weak-binding bundle retains the 10048-word window and 273-word
+protected tail. Layout uses 9726 and cold uses 9730 words, below the
+9775-word live-tail limit. Text packing and unpacking share a resident
+implementation. The native weak-symbol and direct POINT pointer
+relocations pass in a PDP-6 DAIMOS guest: two objects and two linked
+DXR images exactly match host references and D6FS is CLEAN after HALT.
+See daimos-testkit/tests/validation/das-weak-binding/run.sh.
 
 Fresh host and native builds pass after removing the build/install
 wrappers and manual-check dependencies. The earlier build-only cleanup preserved the native pair byte-for-byte.
@@ -69,10 +77,10 @@ defect is demonstrated by those three failures. Native guest acceptance
 and the complete independent opcode oracle are not yet replayed.
 
 Native DAS SHA-256:
-c26deb9234bed362a01c4d4134808ce9195cfe958043b795bcaec87946d84561
+10dbc3ec20931a150945dd1edc57cdd5237b7df1f2ac9cadcaa7438f8a54b679
 
 DOVL SHA-256:
-53ac1603d0d4c70b2189cbcfbb92b0b70efb8add0212ca2a2f7b57c214ec80c4
+0b941e8a52af0c5e1b04d2be757b26338115121a07f589e839e9eb196dfcef6d
 
 ## Historical evidence
 
