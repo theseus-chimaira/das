@@ -98,6 +98,11 @@ reserves words;
 reserves storage units, four per word, rounded up.
 .BR .GLOBAL ", " .GLOBL ", " .EXTERN ", " .COMM " and " .LCOMM
 declare symbol visibility or storage.
+.B .WEAK
+declares a weak global in relocatable object output. Strong definitions
+override weak definitions; unresolved weak references are zero and do not
+extract archive members. An unindexed local POINT pointer to an absent
+weak symbol is null. Use EQU for a fixed local alias.
 .B .EQU
 defines a fixed value;
 .B .SET

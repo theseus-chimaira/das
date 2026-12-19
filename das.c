@@ -2287,7 +2287,8 @@ enum das_token {
     DAS_TOK_SET,
     DAS_TOK_ALIGN,
     DAS_TOK_GLOBAL,
-    DAS_TOK_EXTERN
+    DAS_TOK_EXTERN,
+    DAS_TOK_WEAK
 #ifndef DAS_NATIVE
     , DAS_TOK_ABI
 #endif
@@ -2385,6 +2386,9 @@ struct asmctx {
 #endif
     int eval_silent;
     int pass1_active;
+    unsigned int eval_weak_symbol;
+    int weak_declared;
+    int eval_fixed_alias; /* .equ binds the local definition, not an override. */
     unsigned int forward_records;
     unsigned int set_serial;
 #ifdef DAS_NATIVE_STAGE
@@ -2462,6 +2466,7 @@ static int das_object_mode;
 #define DAS_PHASE_F_STRICT_BASE 000002U
 #define DAS_PHASE_F_KERNEL 000004U
 #define DAS_PHASE_F_OBJECT 000010U
+#define DAS_PHASE_F_WEAK 000020U
 #define DAS_REPT_PACK_WORDS \
     ((DAS_MAX_LINE - 1U + DAS_TARGET_CHARS_PER_WORD - 1U) / \
         DAS_TARGET_CHARS_PER_WORD)
@@ -2996,6 +3001,7 @@ static enum das_token classify_token(struct asmctx *c, const char *key)
         DAS_TOKEN_ENTRY(DAS_W(0000001436707), DAS_TOK_LONG), /* LONG */
         DAS_TOKEN_ENTRY(DAS_W(0000002312164), DAS_TOK_PSECT), /* SECT */
         DAS_TOKEN_ENTRY(DAS_W(0000002413424), DAS_TOK_TEXT), /* TEXT */
+        DAS_TOKEN_ENTRY(DAS_W(0000002712053), DAS_TOK_WEAK), /* WEAK */
         DAS_TOKEN_ENTRY(DAS_W(0000002737104), DAS_TOK_WORD), /* WORD */
         DAS_TOKEN_ENTRY(DAS_W(0000003213117), DAS_TOK_SPACE), /* ZERO */
         DAS_TOKEN_ENTRY(DAS_W(0000005422356), DAS_TOK_ALIGN), /* ALIGN */
@@ -3070,6 +3076,7 @@ static enum das_token classify_token(struct asmctx *c, const char *key)
         DAS_TOKEN_ENTRY(DAS_KEY4('T','E','X','T'), DAS_TOK_TEXT),
         DAS_TOKEN_ENTRY(DAS_KEY5('T','I','T','L','E'), DAS_TOK_NO_WORDS),
         DAS_TOKEN_ENTRY(DAS_KEY6('W','A','R','N','I','N'), DAS_TOK_WARNING),
+        DAS_TOKEN_ENTRY(DAS_KEY4('W','E','A','K'), DAS_TOK_WEAK),
         DAS_TOKEN_ENTRY(DAS_KEY4('W','O','R','D'), DAS_TOK_WORD),
         DAS_TOKEN_ENTRY(DAS_KEY4('Z','E','R','O'), DAS_TOK_SPACE)
     };
@@ -4213,6 +4220,21 @@ static int find_sym(struct asmctx *c, const char *name, struct sym *out)
     return find_sym_hashed(c, name, sym_hash(name), out);
 }
 
+/* Weak binding is a private spill marker, independent of definition and
+ * global-index markers. Keep the existing symbol record layout. */
+static das_word_t weak_symbol_hash(const char *name)
+{
+    return das_mask36(sym_hash(name) ^ DAS_W(0636363636363));
+}
+
+static int obj_symbol_weak(struct asmctx *c, const char *name)
+{
+    struct sym marker;
+    return c->weak_declared &&
+           find_sym_hashed(c, name, weak_symbol_hash(name), &marker) &&
+           marker.sec == (DAS_SEC_ABS | DAS_SYM_KIND_VIS);
+}
+
 static void add_sym_hashed(struct asmctx *c, const char *name,
                            das_word_t hash, int sec, das_word_t value)
 {
@@ -4367,7 +4389,7 @@ static unsigned int obj_global_add(struct asmctx *c, const char *name)
 
 #if !defined(DAS_NATIVE_PHASE2_ONLY)
 #if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 1
-static int native_obj_global_list(struct asmctx *c, const char *rest)
+static int native_obj_global_list(struct asmctx *c, const char *rest, int weak)
 {
     const char *p;
     char name[DAS_MAX_NAME + 1];
@@ -4389,6 +4411,12 @@ static int native_obj_global_list(struct asmctx *c, const char *rest)
         }
         name[n] = 0;
         (void)obj_global_add(c, name);
+        if (weak) {
+            c->weak_declared = 1;
+            if (!obj_symbol_weak(c, name))
+                add_sym_hashed(c, name, weak_symbol_hash(name),
+                    DAS_SEC_ABS | DAS_SYM_KIND_VIS, DAS_W(0));
+        }
         while (*p != 0 && isspace((unsigned char)*p))
             p++;
         if (*p != 0 && *p != ',')
@@ -4499,7 +4527,7 @@ static unsigned int obj_global_add(struct asmctx *c, const char *name)
     return c->obj_global_count;
 }
 
-static int obj_parse_global_list(struct asmctx *c, const char *rest)
+static int obj_parse_global_list(struct asmctx *c, const char *rest, int weak)
 {
     const char *p;
     char name[DAS_MAX_NAME + 1];
@@ -4521,6 +4549,12 @@ static int obj_parse_global_list(struct asmctx *c, const char *rest)
         }
         name[n] = 0;
         (void)obj_global_add(c, name);
+        if (weak) {
+            c->weak_declared = 1;
+            if (!obj_symbol_weak(c, name))
+                add_sym_hashed(c, name, weak_symbol_hash(name),
+                    DAS_SEC_ABS | DAS_SYM_KIND_VIS, DAS_W(0));
+        }
         while (*p != 0 && isspace((unsigned char)*p))
             p++;
         if (*p != 0 && *p != ',')
@@ -5639,6 +5673,18 @@ static struct expr_value expr_resolve_name(struct expr_state *st,
     unsigned int gi;
 
     out = expr_abs(DAS_W(0));
+    if (st->c->object_mode && !st->c->pass1_active &&
+        !st->c->eval_fixed_alias && obj_symbol_weak(st->c, tok)) {
+        gi = obj_global_find(st->c, tok);
+        if (gi == 0U) {
+            expr_error(st, "missing weak object symbol");
+            return out;
+        }
+        st->c->eval_weak_symbol = gi;
+        out.rel = 1;
+        expr_set_symbol(&out, gi);
+        return out;
+    }
     if (!find_sym(st->c, tok, &sym)) {
         gi = 0U;
         if (st->c->pass1_active) {
@@ -6247,6 +6293,7 @@ static int eval_expr_radix(struct asmctx *c, const char *in, unsigned int dot,
     st.default_base = default_base;
     st.failed = 0;
     c->eval_packed_rh = 0;
+    c->eval_weak_symbol = 0U;
 #ifdef DAS_NATIVE_STAGE
     if (st.p == end) {
 #else
@@ -6838,6 +6885,7 @@ static int parsed_word_count(struct asmctx *c, struct das_parsed_line *line,
     case DAS_TOK_ENTRY:
     case DAS_TOK_GLOBAL:
     case DAS_TOK_EXTERN:
+    case DAS_TOK_WEAK:
     case DAS_TOK_ERROR:
     case DAS_TOK_WARNING:
     case DAS_TOK_RADIX:
@@ -7309,8 +7357,12 @@ static int define_assignment(struct asmctx *c,
     generation = 0U;
     if (kind == DAS_SYM_KIND_SET)
         generation = ++c->set_serial;
-    if (eval_expr(c, expr, dot, &value, &reloc) != 0)
+    c->eval_fixed_alias = kind == DAS_SYM_KIND_EQU;
+    reloc = eval_expr(c, expr, dot, &value, &sec);
+    c->eval_fixed_alias = 0;
+    if (reloc != 0)
         return 1;
+    reloc = sec;
     sec = assignment_section(c, reloc, &value);
     if (find_sym(c, name, &oldsym)) {
         int oldkind;
@@ -7669,15 +7721,23 @@ static int pass1_line(struct asmctx *c, char *line, int *sec)
         return 0;
     case DAS_TOK_GLOBAL:
     case DAS_TOK_EXTERN:
+    case DAS_TOK_WEAK:
+        if (parsed.token == DAS_TOK_WEAK && !c->object_mode) {
+            fprintf(stderr, DAS_DIAG("das: weak needs object\n",
+                "das: .weak requires relocatable object output\n"));
+            return 1;
+        }
 #ifndef DAS_NATIVE
-        if (c->object_mode && obj_parse_global_list(c, parsed.rest) != 0) {
+        if (c->object_mode && obj_parse_global_list(c, parsed.rest,
+                parsed.token == DAS_TOK_WEAK) != 0) {
             fprintf(stderr, "das: malformed global symbol list: %s\n",
                     parsed.rest);
             return 1;
         }
 #else
         if (c->object_mode &&
-            native_obj_global_list(c, parsed.rest) != 0) {
+            native_obj_global_list(c, parsed.rest,
+                parsed.token == DAS_TOK_WEAK) != 0) {
             fprintf(stderr, DAS_DIAG("das: bad global\n",
                 "das: malformed global symbol list: %s\n"),
                 parsed.rest);
@@ -7809,6 +7869,9 @@ static int parse_point_word(struct asmctx *c, char *q, unsigned int dot,
     *w = das_mask36(((das_word_t)(35 - pos) << 30) |
         ((das_word_t)size << 24) | ((das_word_t)(ind & 1) << 22) |
         ((das_word_t)(xr & 017) << 18) | (das_word_t)(yy & DAS_HALF_MASK));
+    if (r && !ind && !xr && c->eval_reloc_kind == DAS_OBJ_RELOC_SYMBOL_RH18 &&
+        c->eval_weak_symbol == c->eval_symbol)
+        c->eval_target_sec = DAS_SEC_REL; /* Entire pointer is null if absent. */
     *reloc = r;
     return 0;
 }
@@ -8275,7 +8338,7 @@ static int output_object_relocate_word(struct das_output *out,
         had_rh_reloc = 1;
     } else if (c->eval_reloc_kind == DAS_OBJ_RELOC_SYMBOL_RH18) {
         if (obj_reloc_add(c, loc_sec, loc_off,
-                DAS_OBJ_RELOC_SYMBOL_RH18, DAS_SEC_ABS,
+                DAS_OBJ_RELOC_SYMBOL_RH18, target_sec,
                 c->eval_symbol, packed_rh_addend(c, addend)) != 0)
             return -1;
         had_rh_reloc = 1;
@@ -8413,6 +8476,7 @@ static int output_finish_object(struct das_output *out)
     unsigned int chunk;
     int kind;
     int sec;
+    int has_weak = 0;
 
     c = out->ctx;
     if (output_flush(out) != 0 ||
@@ -8447,6 +8511,10 @@ static int output_finish_object(struct das_output *out)
             kind = 2;
             sec = DAS_SEC_ABS;
             value = DAS_W(0);
+        }
+        if (obj_symbol_weak(c, marker.name)) {
+            kind += 2;
+            has_weak = 1;
         }
         len = (unsigned int)strlen(marker.name);
         nwords = (len + 3U) / 4U;
@@ -8496,6 +8564,8 @@ static int output_finish_object(struct das_output *out)
     if (c->obj_reloc_spill.words != c->obj_reloc_count * 3U)
         return -1;
     header[0] = native_obj_magic(c->obj_extended);
+    if (has_weak)
+        header[0] |= (das_word_t)('W' - ' ');
     header[1] = DAS_WORD(text_total(c), c->loc[DAS_SEC_DATA]);
     header[2] = DAS_WORD(c->loc[DAS_SEC_BSS], c->obj_global_count);
     header[3] = DAS_WORD(c->obj_reloc_count, 0U);
@@ -8589,6 +8659,7 @@ static int output_finish_object(struct das_output *out)
     das_word_t h[5];
     unsigned int i;
     unsigned int entry_symbol;
+    int has_weak = 0;
 
     c = out->ctx;
     if (output_seek_raw(out, out->header_words + out->image_words) != 0)
@@ -8616,6 +8687,10 @@ static int output_finish_object(struct das_output *out)
             kind = 2;
             sec = DAS_SEC_ABS;
             value = DAS_W(0);
+        }
+        if (obj_symbol_weak(c, c->obj_globals[i].name)) {
+            kind += 2;
+            has_weak = 1;
         }
         len = (unsigned int)strlen(c->obj_globals[i].name);
         s0 = DAS_WORD(((unsigned int)kind << 15U) |
@@ -8648,7 +8723,9 @@ static int output_finish_object(struct das_output *out)
     h[0] = dobj_magic_word(c->obj_extended == 2 ? "DOBJ3 " :
         c->obj_extended == 1 ? "DOBJ2 " : "DOBJ1 ");
     /* The A suffix makes unaware readers reject the extension. */
-    if (c->integer_abi != 0U)
+    if (has_weak)
+        h[0] |= (das_word_t)((c->integer_abi != 0U ? 'X' : 'W') - ' ');
+    else if (c->integer_abi != 0U)
         h[0] |= (das_word_t)('A' - ' ');
     h[1] = DAS_WORD(text_total(c), c->loc[DAS_SEC_DATA]);
     h[2] = DAS_WORD(c->loc[DAS_SEC_BSS], c->obj_global_count);
@@ -10085,6 +10162,8 @@ static int phase_export_stream(struct asmctx *c, FILE *out)
         flags |= DAS_PHASE_F_KERNEL;
     if (c->object_mode)
         flags |= DAS_PHASE_F_OBJECT;
+    if (c->weak_declared)
+        flags |= DAS_PHASE_F_WEAK;
     state[0] = (das_word_t)flags;
     state[1] = (das_word_t)c->entry;
     state[2] = (das_word_t)c->loc[DAS_SEC_ABS];
@@ -10195,11 +10274,12 @@ static int phase_import_state(struct asmctx *c, struct host_word_input *in,
     flags = (unsigned int)state[0];
     /* Old optimized phase streams cannot be replayed without rewriting. */
     if ((flags & ~(DAS_PHASE_F_STRICT_BASE | DAS_PHASE_F_KERNEL |
-            DAS_PHASE_F_OBJECT)) != 0U)
+            DAS_PHASE_F_OBJECT | DAS_PHASE_F_WEAK)) != 0U)
         return -1;
     das_strict_base = (flags & DAS_PHASE_F_STRICT_BASE) != 0U;
     das_kernel_mode = (flags & DAS_PHASE_F_KERNEL) != 0U;
     c->object_mode = (flags & DAS_PHASE_F_OBJECT) != 0U;
+    c->weak_declared = (flags & DAS_PHASE_F_WEAK) != 0U;
     c->entry = (unsigned int)state[1];
     c->loc[DAS_SEC_ABS] = (unsigned int)state[2];
     c->loc[DAS_SEC_TEXT] = (unsigned int)state[3];
@@ -12538,6 +12618,7 @@ static int pass2_line(struct asmctx *c, char *line, int *sec,
     case DAS_TOK_ENTRY:
     case DAS_TOK_GLOBAL:
     case DAS_TOK_EXTERN:
+    case DAS_TOK_WEAK:
     case DAS_TOK_ERROR:
     case DAS_TOK_WARNING:
         return 0;
