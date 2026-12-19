@@ -9381,7 +9381,30 @@ static int fill_literals(struct asmctx *c, struct das_output *out)
 
 #if !defined(DAS_NATIVE_PHASE2_ONLY)
 #if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 1
-static int parse_include_line(char *line, char *name, size_t namesz) { char *p, *q, *e; p = strchr(line, ';'); if (p) *p = 0; rtrim(line); p = skipws(line); if (*p == '.') p++; if (!pref_i(p, "INCLUDE", 7)) return 0; p = skipws(p + 7); if (*p != '\"') return -1; q = p + 1; e = strchr(q, '\"'); if (!e) return -1; *e = 0; strcopy(name, q, namesz); return 1; }
+static int parse_include_line(char *line, char *name, size_t namesz)
+{
+    char *p, *q, *e;
+
+    p = strchr(line, ';');
+    if (p) *p = 0;
+    rtrim(line);
+    p = skipws(line);
+    if (*p == '.') p++;
+    if (!pref_i(p, "INCLUDE", 7)) return 0;
+    p += 7;
+    /* A directive is a complete token, not a symbol-name prefix.
+     * Leave labels and assignments to the ordinary line parser. */
+    if (*p && !isspace((unsigned char)*p) && *p != '"') return 0;
+    p = skipws(p);
+    if (*p == ':' || *p == '=') return 0;
+    if (*p != '"') return -1;
+    q = p + 1;
+    e = strchr(q, '"');
+    if (!e) return -1;
+    *e = 0;
+    strcopy(name, q, namesz);
+    return 1;
+}
 static void dirname_of(const char *path, char *out, size_t outsz) { const char *s = strrchr(path, '/'); size_t n; if (!s) { strcopy(out, ".", outsz); return; } n = char_distance(path, s); if (n >= outsz) n = outsz - 1; memcpy(out, path, n); out[n] = 0; }
 static void join_path(const char *dir, const char *name, char *out, size_t outsz)
 {
