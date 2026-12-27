@@ -1780,26 +1780,6 @@ static int lookup_op_key5(das_word_t m, int *nonbase)
     return -1;
 }
 #endif /* native stage */
-#ifndef DAS_NATIVE
-/* Host-side macro validation still passes six-bit packed
- * mnemonic values to lookup_op_mn().  Preserve that interface and
- * convert to the new five-bit key only at this boundary.  Native
- * phase 2 calls lookup_op_key5() directly without resident overhead. */
-static int lookup_op_mn(das_word_t m, int *nonbase)
-{
-    das_word_t key;
-    unsigned int shift;
-
-    key = DAS_W(0);
-    shift = 0U;
-    while (m != DAS_W(0)) {
-        key |= (m & DAS_W(077)) << shift;
-        m >>= 6U;
-        shift += 5U;
-    }
-    return lookup_op_key5(key, nonbase);
-}
-#endif
 #endif
 #else
 /* Native opcode families. Each 36-bit entry contains a five-bit
@@ -2758,6 +2738,7 @@ extern void das_native_die(unsigned int code);
 #else
 static void die(const char *msg) { fprintf(stderr, "das: %s\n", msg); exit(1); }
 #endif
+#ifndef DAS_PHASE2_PROGRAM
 #if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 0
 #if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 0
 DAS_RESIDENT_FN unsigned int das_work_words(unsigned int relmap_words)
@@ -2793,6 +2774,7 @@ DAS_RESIDENT_FN void das_note_work(struct asmctx *c, unsigned int relmap_words)
 #else
 extern void das_note_work(struct asmctx *c, unsigned int relmap_words);
 #endif /* resident shared routine */
+#endif /* phase 1 work accounting */
 #if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 0
 #if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 0
 DAS_RESIDENT_FN void strcopy(char *d, const char *s, size_t n) { if (!n) return; while (n > 1 && *s) { *d++ = *s++; n--; } *d = 0; }
@@ -7561,7 +7543,7 @@ static int pass1_assignment(struct asmctx *c,
  * phase export. Expressions which could not reduce to a single base are
  * evaluated at their source directive in pass 2. A later SET has no
  * value at the original assignment's source position. */
-#if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 2
+#if !defined(DAS_PHASE2_PROGRAM) && (!defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 2)
 static int resolve_forward_assignments(struct asmctx *c)
 {
     das_word_t record[DAS_SYM_RECORD_WORDS];
@@ -8191,86 +8173,6 @@ static void output_object_location(struct das_output *out, unsigned int off,
 }
 #endif /* native stage */
 
-#ifndef DAS_NATIVE
-static int obj_reloc_at_output(struct das_output *out,
-                               const struct das_obj_reloc *r,
-                               unsigned int off)
-{
-    int loc_sec;
-    unsigned int loc_off;
-
-    output_object_location(out, off, &loc_sec, &loc_off);
-    return r->loc_sec == loc_sec && r->offset == loc_off;
-}
-
-static void obj_reloc_remove_output(struct das_output *out, unsigned int off)
-{
-    struct asmctx *c;
-    unsigned int i;
-    unsigned int dst;
-
-    c = out->ctx;
-    dst = 0U;
-    for (i = 0U; i < c->obj_reloc_count; i++) {
-        if (obj_reloc_at_output(out, &c->obj_relocs[i], off))
-            continue;
-        if (dst != i)
-            c->obj_relocs[dst] = c->obj_relocs[i];
-        dst++;
-    }
-    c->obj_reloc_count = dst;
-}
-
-static int obj_reloc_present_output(struct das_output *out, unsigned int off)
-{
-    struct asmctx *c;
-    unsigned int i;
-
-    c = out->ctx;
-    for (i = 0U; i < c->obj_reloc_count; i++) {
-        if (obj_reloc_at_output(out, &c->obj_relocs[i], off))
-            return 1;
-    }
-    return 0;
-}
-
-static int obj_reloc_same_output(struct das_output *out,
-                                 unsigned int aoff, unsigned int boff)
-{
-    struct asmctx *c;
-    const struct das_obj_reloc *a[2];
-    const struct das_obj_reloc *b[2];
-    unsigned int na;
-    unsigned int nb;
-    unsigned int i;
-
-    c = out->ctx;
-    na = 0U;
-    nb = 0U;
-    for (i = 0U; i < c->obj_reloc_count; i++) {
-        if (obj_reloc_at_output(out, &c->obj_relocs[i], aoff)) {
-            if (na >= 2U)
-                return 0;
-            a[na++] = &c->obj_relocs[i];
-        }
-        if (obj_reloc_at_output(out, &c->obj_relocs[i], boff)) {
-            if (nb >= 2U)
-                return 0;
-            b[nb++] = &c->obj_relocs[i];
-        }
-    }
-    if (na != nb)
-        return 0;
-    for (i = 0U; i < na; i++) {
-        if (a[i]->type != b[i]->type ||
-            a[i]->target_sec != b[i]->target_sec ||
-            a[i]->symbol != b[i]->symbol ||
-            a[i]->addend != b[i]->addend)
-            return 0;
-    }
-    return 1;
-}
-#endif
 
 /* A legacy full data word may deliberately pack metadata in its LH.
  * This interpretation is not valid for an explicit EA or LH/RH operand. */
