@@ -182,6 +182,22 @@ full-word relocation using
 The addend must be absolute.
 Do not mix DOBJ2 and DOBJ3 relocations in one object.
 .PP
+Host DAS accepts
+.B .gcstart
+and
+.B .gcend
+in TEXT to delimit a nonempty independently movable region, such as a
+complete function. Regions must be closed and must not nest.
+All entry paths and address references must remain representable by
+relocations or explicit linker roots; do not fall through between regions.
+Cross-region layout expressions and TEXT alignment requiring padding are
+not supported. Unmarked TEXT, DATA, BSS and the assembler literal pool
+remain opaque.
+The markers emit no machine words; DOBJ1R and DOBJ3R carry the additional
+region table. DOBJ2 and native DAS do not support region markers.
+Host DLINK only discards regions with
+.BR --strip-unused .
+.PP
 .BR .ABI " NATIVE71"
 and
 .BR .ABI " RAW72"

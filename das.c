@@ -2270,7 +2270,7 @@ enum das_token {
     DAS_TOK_EXTERN,
     DAS_TOK_WEAK
 #ifndef DAS_NATIVE
-    , DAS_TOK_ABI
+    , DAS_TOK_ABI, DAS_TOK_GCSTART, DAS_TOK_GCEND
 #endif
 };
 struct das_parsed_line {
@@ -2311,6 +2311,9 @@ struct das_obj_reloc {
     unsigned int offset;
     unsigned int symbol;
     das_word_t addend;
+};
+struct das_gc_region {
+    unsigned int start, words;
 };
 #endif
 struct asmctx {
@@ -2363,6 +2366,9 @@ struct asmctx {
     struct das_obj_reloc *obj_relocs;
     unsigned int obj_reloc_count;
     unsigned int obj_reloc_cap;
+    struct das_gc_region *gc_regions;
+    unsigned int gc_region_count, gc_region_cap, gc_region_start;
+    int gc_region_open, gc_layout_sensitive;
 #endif
     int eval_silent;
     int pass1_active;
@@ -3072,6 +3078,12 @@ static enum das_token classify_token(struct asmctx *c, const char *key)
 
     if (pref_i(key, "P2ALIGN", 7) && key[7] == 0)
         return DAS_TOK_ALIGN;
+#ifndef DAS_NATIVE
+    if (pref_i(key, "GC", 2)) {
+        if (streqi(key, "GCSTART")) return DAS_TOK_GCSTART;
+        if (streqi(key, "GCEND")) return DAS_TOK_GCEND;
+    }
+#endif
 #ifdef DAS_NATIVE
     first = (unsigned int)(das_ascii_upper((unsigned char)key[0]) - 'A');
 #else
@@ -5600,6 +5612,27 @@ static int expr_same_reloc_base(struct expr_value a, struct expr_value b)
 }
 #endif /* native stage */
 
+#ifndef DAS_NATIVE
+/* Distinguish each explicit region and each intervening opaque interval.
+ * A difference between independently movable intervals cannot be reduced
+ * to an absolute constant in DOBJ1R. */
+static unsigned int gc_fragment(const struct asmctx *c, das_word_t off)
+{
+    unsigned int lo = 0U, hi = c->gc_region_count;
+    while (lo < hi) {
+        unsigned int mid = lo + (hi - lo) / 2U;
+        const struct das_gc_region *r = &c->gc_regions[mid];
+        if (off < r->start)
+            hi = mid;
+        else if (off - r->start >= r->words)
+            lo = mid + 1U;
+        else
+            return 2U * mid + 1U;
+    }
+    return 2U * lo;
+}
+#endif
+
 /* Addition and subtraction share the same relocation algebra on host and
  * native DAS. A result with zero relocation is absolute only when two
  * exact bases cancel, not merely because their relocation counts cancel.
@@ -5612,6 +5645,25 @@ static int expr_addsub(struct expr_state *st, struct expr_value *a,
     int rel;
 
     rel = a->rel + (subtract ? -b.rel : b.rel);
+#ifndef DAS_NATIVE
+    if (st->c->gc_region_count && !st->c->pass1_active) {
+        int at = a->rel && a->reloc_kind == DAS_OBJ_RELOC_LOCAL_RH18 &&
+                 a->target_sec == DAS_SEC_TEXT;
+        int bt = b.rel && b.reloc_kind == DAS_OBJ_RELOC_LOCAL_RH18 &&
+                 b.target_sec == DAS_SEC_TEXT;
+        das_word_t result = subtract ? das_mask36(a->value - b.value) :
+                                      das_mask36(a->value + b.value);
+        if ((at && bt && !rel &&
+             gc_fragment(st->c, a->value) != gc_fragment(st->c, b.value)) ||
+            (at && !b.rel && gc_fragment(st->c, a->value) !=
+             gc_fragment(st->c, result)) ||
+            (bt && !a->rel && !subtract && gc_fragment(st->c, b.value) !=
+             gc_fragment(st->c, result))) {
+            expr_error(st, "expression crosses independently movable TEXT regions");
+            return -1;
+        }
+    }
+#endif
     if (a->rel != 0 && b.rel != 0) {
         if (rel != 0) {
             expr_error(st, "unsupported relocation expression");
@@ -6856,6 +6908,12 @@ static int align_word_padding(struct asmctx *c, char *arg, unsigned int dot,
         *padding = 0U;
         return 0;
     }
+#ifndef DAS_NATIVE
+    /* A word-alignment directive (power <= 2) is a no-op on PDP-10.
+     * Only stronger TEXT alignments constrain movement of GC regions. */
+    if (c->eval_section == DAS_SEC_TEXT)
+        c->gc_layout_sensitive = 1;
+#endif
     align_words = 1U << ((unsigned int)power - 2U);
     *padding = (0U - loc) & (align_words - 1U);
     return 0;
@@ -6887,6 +6945,8 @@ static int parsed_word_count(struct asmctx *c, struct das_parsed_line *line,
     case DAS_TOK_DIRECTIVE:
 #ifndef DAS_NATIVE
     case DAS_TOK_ABI:
+    case DAS_TOK_GCSTART:
+    case DAS_TOK_GCEND:
 #endif
     case DAS_TOK_NO_WORDS:
     case DAS_TOK_ENTRY:
@@ -7641,6 +7701,40 @@ static int set_integer_abi(struct asmctx *c, const char *arg)
     fprintf(stderr, "das: invalid or conflicting integer ABI: %s\n", arg);
     return 1;
 }
+
+/* The producer asserts that the interval can move independently: no
+ * fall-through or layout-sensitive hidden references across its edges. */
+static int record_gc_marker(struct asmctx *c, int sec,
+                            const struct das_parsed_line *p)
+{
+    unsigned int loc = c->loc[DAS_SEC_TEXT];
+    int start = p->token == DAS_TOK_GCSTART;
+    if (!c->object_mode || sec != DAS_SEC_TEXT || *p->rest ||
+        start == c->gc_region_open || (!start && loc <= c->gc_region_start)) {
+        fprintf(stderr, "das: invalid or mismatched GC region marker\n");
+        return 1;
+    }
+    if (start) {
+        c->gc_region_start = loc;
+        c->gc_region_open = 1;
+        return 0;
+    }
+    if (c->gc_region_count == DAS_HALF_MASK)
+        return 1;
+    if (c->gc_region_count == c->gc_region_cap) {
+        unsigned int cap = c->gc_region_cap ? c->gc_region_cap * 2U : 16U;
+        struct das_gc_region *v;
+        if (cap > DAS_HALF_MASK) cap = DAS_HALF_MASK;
+        v = realloc(c->gc_regions, (size_t)cap * sizeof(*v));
+        if (!v) return 1;
+        c->gc_regions = v;
+        c->gc_region_cap = cap;
+    }
+    c->gc_regions[c->gc_region_count].start = c->gc_region_start;
+    c->gc_regions[c->gc_region_count++].words = loc - c->gc_region_start;
+    c->gc_region_open = 0;
+    return 0;
+}
 #endif
 
 #if !defined(DAS_NATIVE_STAGE) || DAS_NATIVE_STAGE == 1
@@ -7695,6 +7789,9 @@ static int pass1_line(struct asmctx *c, char *line, int *sec)
 #ifndef DAS_NATIVE
     case DAS_TOK_ABI:
         return set_integer_abi(c, parsed.rest);
+    case DAS_TOK_GCSTART:
+    case DAS_TOK_GCEND:
+        return record_gc_marker(c, *sec, &parsed);
 #endif
     case DAS_TOK_DIRECTIVE:
         /* .DIRECTIVE KL10 selects KL10 extended instruction syntax in
@@ -7774,6 +7871,9 @@ static int pass1_line(struct asmctx *c, char *line, int *sec)
     case DAS_TOK_ORG: {
         unsigned int target;
         unsigned int dot;
+#ifndef DAS_NATIVE
+        if (*sec == DAS_SEC_TEXT) c->gc_layout_sensitive = 1;
+#endif
 
         dot = sec_base(c, *sec) + c->loc[*sec];
         if (org_word_target(c, parsed.rest, dot, c->loc[*sec], &target) != 0) {
@@ -8589,6 +8689,11 @@ static int output_finish_object(struct das_output *out)
     int has_weak = 0;
 
     c = out->ctx;
+    if (c->gc_region_open || (c->gc_region_count &&
+        (c->gc_layout_sensitive || c->obj_extended == 1))) {
+        fprintf(stderr, "das: GC regions require closed, independently movable DOBJ1/DOBJ3 TEXT\n");
+        return -1;
+    }
     if (output_seek_raw(out, out->header_words + out->image_words) != 0)
         return -1;
     for (i = 0U; i < c->obj_global_count; i++) {
@@ -8645,19 +8750,26 @@ static int output_finish_object(struct das_output *out)
             write_words_host(out->file, &r->addend, 1U) != 0)
             return -1;
     }
+    for (i = 0U; i < c->gc_region_count; i++) {
+        das_word_t w = DAS_WORD(c->gc_regions[i].start, c->gc_regions[i].words);
+        if (write_words_host(out->file, &w, 1U) != 0)
+            return -1;
+    }
     entry_symbol = c->entry_name[0] != 0 ?
         obj_global_find(c, c->entry_name) : 0U;
     h[0] = dobj_magic_word(c->obj_extended == 2 ? "DOBJ3 " :
         c->obj_extended == 1 ? "DOBJ2 " : "DOBJ1 ");
     /* The A suffix makes unaware readers reject the extension. */
-    if (has_weak)
+    if (c->gc_region_count)
+        h[0] |= (das_word_t)('R' - ' ');
+    else if (has_weak)
         h[0] |= (das_word_t)((c->integer_abi != 0U ? 'X' : 'W') - ' ');
     else if (c->integer_abi != 0U)
         h[0] |= (das_word_t)('A' - ' ');
     h[1] = DAS_WORD(text_total(c), c->loc[DAS_SEC_DATA]);
     h[2] = DAS_WORD(c->loc[DAS_SEC_BSS], c->obj_global_count);
     h[3] = DAS_WORD(c->obj_reloc_count, c->integer_abi);
-    h[4] = DAS_WORD(0U, entry_symbol);
+    h[4] = DAS_WORD(c->gc_region_count, entry_symbol);
     if (output_seek_raw(out, 0U) != 0)
         return -1;
     if (write_words_host(out->file, h, 5U) != 0)
@@ -12494,6 +12606,9 @@ static int pass2_line(struct asmctx *c, char *line, int *sec,
 #ifndef DAS_NATIVE
     case DAS_TOK_ABI:
         return set_integer_abi(c, parsed.rest);
+    case DAS_TOK_GCSTART:
+    case DAS_TOK_GCEND:
+        return 0; /* Exact interval was recorded in the layout pass. */
 #endif
     case DAS_TOK_DIRECTIVE:
         if (!streqi(parsed.key, "DIRECTIVE") ||
@@ -13613,6 +13728,7 @@ static int assemble_file(const char *infile, const char *outfile,
     free(relmap);
     free(c->obj_globals);
     free(c->obj_relocs);
+    free(c->gc_regions);
 #endif
     store_close(c);
     return rc;
